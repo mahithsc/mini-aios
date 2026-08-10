@@ -290,8 +290,9 @@ def main() -> int:
     args = ap.parse_args()
 
     api_key = _env_api_key()
-
+    
     domains = [d.strip() for d in args.domains.split(",") if d.strip()]
+    
     try:
         roles_map: Dict[str, List[str]] = json.loads(args.roles)
     except json.JSONDecodeError as e:
