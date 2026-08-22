@@ -9,7 +9,12 @@ from aios_core.workspace import resolve_workspace_path
 from pydantic import TypeAdapter
 
 from server.types.chat import AssistantMessage, ChatMessage, MessageAttachment, UserMessage
-from server.uploads import AUDIO_FILE_EXTENSIONS, AUDIO_MIME_TYPES, TEXT_FILE_EXTENSIONS, TEXT_MIME_TYPES
+from server.services.uploads import (
+    AUDIO_FILE_EXTENSIONS,
+    AUDIO_MIME_TYPES,
+    TEXT_FILE_EXTENSIONS,
+    TEXT_MIME_TYPES,
+)
 
 CHAT_MESSAGE_ADAPTER = TypeAdapter(ChatMessage)
 

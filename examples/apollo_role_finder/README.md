@@ -20,7 +20,7 @@ pip install -r requirements.txt
 ```bash
 export APOLLO_API_KEY='YOUR_KEY'
 
-python apollo_role_finder.py \
+python main.py \
   --domains 'example.com' \
   --roles '{
     "president": ["president", "ceo"],

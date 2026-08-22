@@ -18,9 +18,9 @@ from aios_core.runtime_context import (
 from aios_core.sessions import load_chat_session
 from aios_core.tools.codex_job import _manager as codex_job_manager
 from server.execution.service import RunsService, build_run_event
-from server.lights import lights
+from server.services.lights import lights
 from server.types.run import Run
-from server.utils.utils import format_chat_messages_to_model_messages
+from server.execution.messages import format_chat_messages_to_model_messages
 
 
 def _normalize_tool_result(tool_name: str, result: object) -> object:

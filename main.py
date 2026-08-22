@@ -4,7 +4,7 @@ import os
 
 import uvicorn
 
-from server.server import app
+from server.app import app
 
 
 def main() -> None:

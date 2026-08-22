@@ -3,23 +3,26 @@ from __future__ import annotations
 import asyncio
 import logging
 from contextlib import asynccontextmanager
-from pathlib import Path
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
 
-from aios_core.initialize import register_runtime_shutdown, shutdown_runtime, start_runtime
-from aios_core.sessions import get_chat_artifacts_dir
-from server.execution.runtime import get_runs_service, shutdown_runs_service, start_runs_service
+from aios_core.initialize import (
+    register_runtime_shutdown,
+    shutdown_runtime,
+    start_runtime,
+)
 from server.cloud_events import shutdown_cloud_device_events, start_cloud_device_events
-from server.types.run import RunCreateRequest
+from server.execution.runtime import (
+    get_runs_service,
+    shutdown_runs_service,
+    start_runs_service,
+)
 from server.gateway.routes import router as gateway_router
-from server.lights import lights
 from server.notifications.runtime import shutdown_notification_service, start_notification_service
-from server.transcriptions import TranscriptionResponse, transcribe_upload
-from server.updater import router as updater_router
-from server.uploads import save_uploads
+from server.routes import api_router
+from server.services.lights import lights
+from server.types.run import RunCreateRequest
 
 register_runtime_shutdown()
 log = logging.getLogger(__name__)
@@ -195,50 +198,4 @@ app.add_middleware(
 # never on the device box. The box authenticates LAN callers with a local token
 # (see server.gateway.routes.require_gateway_auth) and holds no cloud secrets.
 app.include_router(gateway_router)
-app.include_router(updater_router)
-
-
-@app.get("/health")
-async def health() -> dict[str, str]:
-    return {"status": "ok"}
-
-
-@app.post("/attachments")
-async def upload_attachments(
-    chatId: str = Form(...),
-    files: list[UploadFile] = File(...),
-) -> dict[str, object]:
-    attachments = await save_uploads(chatId, files)
-    return {"attachments": [attachment.model_dump(mode="json") for attachment in attachments]}
-
-
-@app.post("/transcriptions", response_model=TranscriptionResponse)
-async def create_transcription(
-    file: UploadFile = File(...),
-    startedAt: int | None = Form(None),
-    endedAt: int | None = Form(None),
-    mimeType: str | None = Form(None),
-) -> TranscriptionResponse:
-    return await transcribe_upload(
-        file,
-        started_at=startedAt,
-        ended_at=endedAt,
-        mime_type=mimeType,
-    )
-
-
-@app.get("/session-artifacts/{chat_id}/{artifact_path:path}")
-async def get_session_artifact_file(chat_id: str, artifact_path: str) -> FileResponse:
-    artifacts_root = get_chat_artifacts_dir(chat_id).resolve()
-    requested_relative_path = Path(artifact_path)
-    requested_path = (artifacts_root / requested_relative_path).resolve()
-
-    try:
-        requested_path.relative_to(artifacts_root)
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail="Artifact not found.") from exc
-
-    if not requested_path.exists() or not requested_path.is_file():
-        raise HTTPException(status_code=404, detail="Artifact not found.")
-
-    return FileResponse(requested_path)
+app.include_router(api_router)

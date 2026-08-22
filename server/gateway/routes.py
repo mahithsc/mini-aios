@@ -28,7 +28,7 @@ from server.types.notification import (
     NotificationListResponse,
 )
 from server.types.run import RunCreateRequest
-from server.updater import require_accepting_work
+from server.routes.updater import require_accepting_work
 
 from .bus import get_gateway_bus
 from .schemas import (
