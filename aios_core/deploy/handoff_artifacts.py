@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict
 
-from .archive import create_artifact_archive
+from .archive import create_git_artifact_archive
 from .cloud_client import CloudDeployClient, DeploymentComponent
 from .worktree_handoff import (
     WorktreeHandoffError,
@@ -86,12 +86,13 @@ def create_uploaded_artifact_from_handoff(
             expected={WorktreeStatus.SANITIZING},
         )
         with tempfile.TemporaryDirectory(prefix="aios-handoff-artifact-") as directory:
-            archive = create_artifact_archive(
-                record.path,
+            archive = create_git_artifact_archive(
+                record.repository,
+                record.source_commit,
                 Path(directory) / "artifact.tar.gz",
             )
-            # Detect source mutation across the archive pass before any bytes
-            # leave the device. The archive digest remains the deployed-byte ID.
+            # The deployed bytes came from immutable Git objects. Revalidate the
+            # claimed checkout as a separate lifecycle integrity check.
             registry.validate_claimed(record)
             if archive.manifest.app_id != app_id:
                 raise WorktreeHandoffError(

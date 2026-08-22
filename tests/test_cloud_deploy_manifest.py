@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import subprocess
 import tarfile
 from pathlib import Path
 
 import pytest
 
-from aios_core.deploy.archive import create_artifact_archive
+from aios_core.deploy.archive import (
+    create_artifact_archive,
+    create_git_artifact_archive,
+)
 from aios_core.deploy.manifest import (
     ManifestValidationError,
     load_deployment_manifest,
@@ -156,6 +160,48 @@ def test_artifact_rejects_secret_material(
         validate_artifact_tree(tmp_path)
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        "sk-proj-abcdefghijklmnopqrstuvwxyz123456",
+        "sb_secret_abcdefghijklmnopqrstuvwxyz123456",
+        "dop_v1_0123456789abcdef0123456789abcdef01234567",
+        "cfat_abcdefghijklmnopqrstuvwxyz123456",
+        "vcp_abcdefghijklmnopqrstuvwxyz123456",
+        "postgresql://app_user:not-a-real-password@db.example.test/app",
+    ],
+)
+def test_artifact_rejects_supported_provider_credentials(
+    tmp_path: Path,
+    value: str,
+) -> None:
+    _write_valid_app(tmp_path)
+    (tmp_path / "server" / "config.txt").write_text(value)
+
+    with pytest.raises(ManifestValidationError, match="credential material"):
+        validate_artifact_tree(tmp_path)
+
+
+def test_artifact_rejects_nonempty_safe_env_template(tmp_path: Path) -> None:
+    _write_valid_app(tmp_path)
+    (tmp_path / ".env.example").write_text(
+        "EMPTY=\nQUOTED_EMPTY=\"\"\nSECRET=not-a-real-secret\n"
+    )
+
+    with pytest.raises(ManifestValidationError, match="Non-empty environment"):
+        validate_artifact_tree(tmp_path)
+
+
+def test_artifact_scans_credentials_across_chunk_boundaries(tmp_path: Path) -> None:
+    _write_valid_app(tmp_path)
+    prefix = b"x" * (1024 * 1024 - 5) + b"\n"
+    token = b"cfat_abcdefghijklmnopqrstuvwxyz123456"
+    (tmp_path / "server" / "large.bin").write_bytes(prefix + token)
+
+    with pytest.raises(ManifestValidationError, match="credential material"):
+        validate_artifact_tree(tmp_path)
+
+
 def test_artifact_rejects_symlinks(tmp_path: Path) -> None:
     _write_valid_app(tmp_path)
     (tmp_path / "server" / "linked").symlink_to(tmp_path / "server" / "app.py")
@@ -183,6 +229,46 @@ def test_archive_contains_dockerfile_and_is_deterministic(tmp_path: Path) -> Non
     assert members == sorted(members)
     assert ".env.example" in members
     assert "server/Dockerfile" in members
+
+
+def test_git_archive_uses_committed_bytes_not_mutable_worktree(
+    tmp_path: Path,
+) -> None:
+    app_dir = tmp_path / "app"
+    app_dir.mkdir()
+    _write_valid_app(app_dir)
+    subprocess.run(["git", "init", "-q", str(app_dir)], check=True)
+    subprocess.run(
+        ["git", "-C", str(app_dir), "config", "user.email", "test@example.test"],
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(app_dir), "config", "user.name", "Test User"],
+        check=True,
+    )
+    subprocess.run(["git", "-C", str(app_dir), "add", "--all"], check=True)
+    subprocess.run(
+        ["git", "-C", str(app_dir), "commit", "-qm", "initial"],
+        check=True,
+    )
+    commit = subprocess.run(
+        ["git", "-C", str(app_dir), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    (app_dir / "server" / "app.py").write_text("print('mutated')\n")
+
+    sealed = create_git_artifact_archive(
+        app_dir,
+        commit,
+        tmp_path / "artifact.tar.gz",
+    )
+
+    with tarfile.open(sealed.path, "r:gz") as archive:
+        app = archive.extractfile("server/app.py")
+        assert app is not None
+        assert app.read() == b"print('ready')\n"
 
 
 def test_artifact_excludes_aios_history_and_handoff_metadata(tmp_path: Path) -> None:

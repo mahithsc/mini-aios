@@ -43,12 +43,24 @@ _IGNORED_ROOT_FILES = {"HISTORY.md"}
 _IGNORED_ROOT_DIRECTORIES = {".aios"}
 _SAFE_ENV_TEMPLATES = {".env.example", ".env.sample", ".env.template"}
 _FORBIDDEN_SUFFIXES = {".key", ".p12", ".pem", ".pfx"}
+_SECRET_SCAN_CHUNK_BYTES = 1024 * 1024
+_SECRET_SCAN_OVERLAP_BYTES = 4096
 _HIGH_CONFIDENCE_SECRET_PATTERNS = (
     re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
     re.compile(rb"\bAKIA[A-Z0-9]{16}\b"),
     re.compile(rb"\bgh[pousr]_[A-Za-z0-9]{30,}\b"),
     re.compile(rb"\bsk_live_[A-Za-z0-9]{16,}\b"),
+    re.compile(rb"\bsk-proj-[A-Za-z0-9_-]{20,}\b"),
+    re.compile(rb"\bsb_secret_[A-Za-z0-9_-]{20,}\b"),
+    re.compile(rb"\bdop_v1_[A-Fa-f0-9]{40,}\b"),
+    re.compile(rb"\bcfat_[A-Za-z0-9_-]{20,}\b"),
+    re.compile(rb"\bvcp_[A-Za-z0-9_-]{20,}\b"),
+    re.compile(
+        rb"\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss)"
+        rb"://[^/\s:@]+:[^@\s/]+@"
+    ),
 )
+_ENV_ASSIGNMENT = re.compile(rb"^[A-Za-z_][A-Za-z0-9_]*\s*=\s*(.*?)\s*$")
 
 
 class ManifestValidationError(ValueError):
@@ -242,15 +254,9 @@ def validate_artifact_tree(
         digest.update(len(relative_bytes).to_bytes(4, "big"))
         digest.update(relative_bytes)
         digest.update(size.to_bytes(8, "big"))
+        _validate_file_credentials(path, relative)
         with path.open("rb") as handle:
-            while chunk := handle.read(1024 * 1024):
-                if any(
-                    pattern.search(chunk)
-                    for pattern in _HIGH_CONFIDENCE_SECRET_PATTERNS
-                ):
-                    raise ManifestValidationError(
-                        f"Possible credential material found in {relative}"
-                    )
+            while chunk := handle.read(_SECRET_SCAN_CHUNK_BYTES):
                 digest.update(chunk)
 
     if file_count == 0:
@@ -345,3 +351,33 @@ def _validate_artifact_filename(relative: Path) -> None:
         raise ManifestValidationError(f"Environment file is not allowed: {relative}")
     if relative.suffix.lower() in _FORBIDDEN_SUFFIXES:
         raise ManifestValidationError(f"Credential file is not allowed: {relative}")
+
+
+def _validate_file_credentials(path: Path, relative: Path) -> None:
+    """Reject credential material without missing values across chunk boundaries."""
+
+    if relative.name in _SAFE_ENV_TEMPLATES:
+        with path.open("rb") as handle:
+            for line_number, raw_line in enumerate(handle, start=1):
+                line = raw_line.strip()
+                if not line or line.startswith(b"#"):
+                    continue
+                match = _ENV_ASSIGNMENT.fullmatch(line)
+                if match is None:
+                    continue
+                value = match.group(1).strip()
+                if value not in {b"", b'""', b"''"}:
+                    raise ManifestValidationError(
+                        f"Non-empty environment template value found in {relative}:"
+                        f"{line_number}"
+                    )
+
+    overlap = b""
+    with path.open("rb") as handle:
+        while chunk := handle.read(_SECRET_SCAN_CHUNK_BYTES):
+            window = overlap + chunk
+            if any(pattern.search(window) for pattern in _HIGH_CONFIDENCE_SECRET_PATTERNS):
+                raise ManifestValidationError(
+                    f"Possible credential material found in {relative}"
+                )
+            overlap = window[-_SECRET_SCAN_OVERLAP_BYTES:]

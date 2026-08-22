@@ -6,8 +6,11 @@ import gzip
 import hashlib
 import os
 import secrets
+import shutil
+import subprocess
 import tarfile
-from pathlib import Path
+import tempfile
+from pathlib import Path, PurePosixPath
 
 from pydantic import BaseModel, ConfigDict
 
@@ -90,3 +93,64 @@ def create_artifact_archive(
         source=inventory,
         manifest=manifest,
     )
+
+
+def create_git_artifact_archive(
+    repository: str | Path,
+    source_commit: str,
+    destination: str | Path,
+) -> ArtifactArchive:
+    """Build an artifact from immutable Git objects, not a mutable worktree."""
+
+    repo = Path(repository).resolve()
+    output = Path(destination).resolve()
+    with tempfile.TemporaryDirectory(prefix="aios-git-artifact-") as directory:
+        temporary_root = Path(directory)
+        git_tar = temporary_root / "source.tar"
+        snapshot = temporary_root / "source"
+        snapshot.mkdir()
+        try:
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(repo),
+                    "archive",
+                    "--format=tar",
+                    f"--output={git_tar}",
+                    source_commit,
+                ],
+                check=True,
+                capture_output=True,
+            )
+        except (OSError, subprocess.CalledProcessError) as exc:
+            raise ManifestValidationError(
+                "Could not materialize the committed artifact source"
+            ) from exc
+        _extract_git_snapshot(git_tar, snapshot)
+        return create_artifact_archive(snapshot, output)
+
+
+def _extract_git_snapshot(source_tar: Path, destination: Path) -> None:
+    with tarfile.open(source_tar, "r:") as archive:
+        for member in archive:
+            relative = PurePosixPath(member.name)
+            if relative.is_absolute() or ".." in relative.parts:
+                raise ManifestValidationError("Git archive contains an unsafe path")
+            target = destination.joinpath(*relative.parts)
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            if not member.isfile():
+                raise ManifestValidationError(
+                    f"Git archive contains an unsupported entry: {member.name}"
+                )
+            extracted = archive.extractfile(member)
+            if extracted is None:
+                raise ManifestValidationError(
+                    f"Could not read Git archive entry: {member.name}"
+                )
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("wb") as output:
+                shutil.copyfileobj(extracted, output)
+            target.chmod(0o755 if member.mode & 0o111 else 0o644)
