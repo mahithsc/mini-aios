@@ -63,6 +63,43 @@ def test_valid_manifest_and_artifact_are_deterministic(tmp_path: Path) -> None:
     assert validate_artifact_tree(tmp_path).sha256 != first.sha256
 
 
+def test_manifest_accepts_server_source_at_artifact_root(tmp_path: Path) -> None:
+    (tmp_path / "Dockerfile").write_text("FROM scratch\n")
+    (tmp_path / "app.py").write_text("print('ready')\n")
+    (tmp_path / "aios.deploy.yaml").write_text(
+        """
+version: 1
+app_id: app_rootserver
+server:
+  source: .
+  dockerfile: Dockerfile
+  health_path: /health
+""".lstrip()
+    )
+
+    manifest = load_deployment_manifest(tmp_path)
+
+    assert manifest.server is not None
+    assert manifest.server.source == "."
+
+
+def test_manifest_accepts_frontend_source_at_artifact_root(tmp_path: Path) -> None:
+    (tmp_path / "index.html").write_text("<h1>Hello</h1>\n")
+    (tmp_path / "aios.deploy.yaml").write_text(
+        """
+version: 1
+app_id: app_rootfrontend
+frontend:
+  source: .
+""".lstrip()
+    )
+
+    manifest = load_deployment_manifest(tmp_path)
+
+    assert manifest.frontend is not None
+    assert manifest.frontend.source == "."
+
+
 @pytest.mark.parametrize(
     "manifest",
     [

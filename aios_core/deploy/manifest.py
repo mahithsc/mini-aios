@@ -322,7 +322,8 @@ def _validate_component_paths(root: Path, manifest: DeploymentManifest) -> None:
 
     for label, relative, directory in expected:
         relative_path = PurePosixPath(relative)
-        if relative_path.parts[0] in _IGNORED_ROOT_DIRECTORIES or (
+        root_part = relative_path.parts[0] if relative_path.parts else None
+        if root_part in _IGNORED_ROOT_DIRECTORIES or (
             len(relative_path.parts) == 1 and relative_path.name in _IGNORED_ROOT_FILES
         ):
             raise ManifestValidationError(
