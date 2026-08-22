@@ -1,4 +1,4 @@
-# AIOS Agent Instructions
+<!-- # AIOS Agent Instructions
 
 ## Durable app workspaces
 
@@ -100,4 +100,4 @@ current app workspace, `list_app_media` to discover stored objects,
 `get_app_media_url` for a temporary private read URL, and `delete_app_media` for
 removal. Do not call Supabase Storage directly and never request or use its
 secret/service key. Static frontend assets that ship with a release should stay
-inside the frontend artifact instead of being uploaded as runtime media.
+inside the frontend artifact instead of being uploaded as runtime media. -->
