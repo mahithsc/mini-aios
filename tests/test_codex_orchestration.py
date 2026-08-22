@@ -16,7 +16,7 @@ from server.execution.service import RunsService
 from server.execution.service import build_run_event
 from server.execution.store import FileRunStore
 from server.gateway.store import insert_gateway_event, list_gateway_events_after
-from server.server import _submit_codex_continuation
+from server.app import _submit_codex_continuation
 from server.types.run import Run, RunCreateRequest
 
 
