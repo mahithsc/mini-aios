@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from datetime import datetime
-from typing import Any, Mapping, Sequence
+from typing import Any
 from zoneinfo import ZoneInfo
 
 _BASE_TOOLS_BLOCK = """
@@ -79,12 +80,146 @@ _BASE_TOOLS_BLOCK = """
     {"process_id": "string", "signal": "string?"},
     process_kill,
 ),
+"codex_start": (
+    "Required routing tool for every coding or app-building task. Starts the "
+    "Codex coding agent as a BACKGROUND job and returns a job_id immediately, so "
+    "long builds never block the turn or hit a timeout. The runtime automatically "
+    "starts a continuation turn when Codex finishes or requests input; acknowledge "
+    "the delegation and end the current turn instead of polling. Use it for any request "
+    "involving code, an app, a website, a backend, a frontend, a database schema, "
+    "repository exploration, debugging, testing, configuration, or deployment. "
+    "Codex cannot see this "
+    "chat, so `task` must be complete and self-contained: state the concrete goal, "
+    "name the target files, and include any needed context. `path` is the working "
+    "directory. Durable app requests automatically receive the host-owned history/commit "
+    "contract. Set deploy=true only when the user explicitly requested deployment; "
+    "Codex prepares a registered workspace handoff but never calls cloud deployment tools.",
+    {"task": "string (self-contained instruction, incl. target files/context)",
+     "model": "string?", "path": "string? (working directory; default '.')",
+     "deploy": "boolean? (default false; explicit deployment requests only)"},
+    codex_start,
+),
+"codex_poll": (
+    "Diagnostic inspection for a Codex job. Normal delegation is resumed "
+    "automatically by the runtime, so do not repeatedly poll after codex_start. Returns status "
+    "(running|awaiting_input|done|error|cancelled), new "
+    "activity events since `cursor` (commands run, files changed), the updated "
+    "cursor, and — when done — Codex's final result. If status is "
+    "awaiting_input, ask the user the structured pending_input questions and "
+    "submit their reply with codex_answer. Pass `wait` (seconds) to block briefly.",
+    {"job_id": "string", "cursor": "number? (from the previous poll)",
+     "wait": "number? (seconds to block for progress; default 0)"},
+    codex_poll,
+),
+"codex_answer": (
+    "Resume a Codex job that is awaiting_input. Copy each pending_input question "
+    "id to an answers object; each value may be a string or list of strings.",
+    {"job_id": "string", "answers": "object keyed by question id"},
+    codex_answer,
+),
+"codex_stop": (
+    "Stop a running Codex job started with codex_start.",
+    {"job_id": "string"},
+    codex_stop,
+),
+"codex_subagent": (
+    "Synchronous variant of codex_start/codex_poll: runs Codex to completion and "
+    "returns its final result in one call (blocks the turn). Prefer the async "
+    "codex_start + codex_poll flow; use this only for short tasks where blocking "
+    "is fine. Same self-contained `task` requirement.",
+    {"task": "string (self-contained instruction, incl. target files/context)",
+     "timeout": "number?", "model": "string?",
+     "path": "string? (working directory; default '.')"},
+    codex_subagent,
+),
 "codex": (
-    "Delegate one coding task to Codex CLI (codex exec). "
-    "Use for complex edits where a separate coding agent may perform better.",
+    "Low-level blocking codex exec (no streaming). Prefer codex_start; use only "
+    "when neither async nor streaming is wanted.",
     {"task": "string", "timeout": "number?", "model": "string?",
      "path": "string? (working directory; default '.')"},
     codex,
+),
+"app_create": (
+    "Idempotently reserve a cloud app identity and create its durable local "
+    "workspace/apps/<app-id> source directory. Use the returned workspace_path "
+    "for Codex.",
+    {"name": "string (human-readable app name)"},
+    app_create,
+),
+"app_workspace": (
+    "Resolve an existing cloud app to its durable local source directory. If the "
+    "app only exists in a legacy chat session, safely adopts the richest matching "
+    "source tree into workspace/apps/<app-id>. Never fabricate replacement source "
+    "when found=false.",
+    {"app_id": "string"},
+    app_workspace,
+),
+"app_info": (
+    "Get sanitized cloud app metadata plus latest component status/error fields. "
+    "Internal deployment IDs, provider URLs, and storage credentials are omitted.",
+    {"app_id": "string"},
+    app_info,
+),
+"secrets_list": (
+    "List the user's cloud secret references, labels, kinds, versions, and configured "
+    "state. This tool never returns secret values.",
+    {},
+    secrets_list,
+),
+"apps_list": (
+    "List every durable local app directory under workspace/apps, including unfinished "
+    "apps that have never been deployed or registered in the cloud. Returns each app's "
+    "name, app_id, absolute workspace_path, manifest state, and declared components. "
+    "Use it to locate existing app source before calling codex_start.",
+    {},
+    apps_list,
+),
+"deploy_app": (
+    "Turn one completed Codex workspace handoff into one immutable aggregate app "
+    "deployment. The cloud owns database, server, frontend, verification, and route "
+    "ordering. Pass only the exact handoff ID returned by the completed Codex job.",
+    {"handoff_id": "string (exact completed Codex workspace_handoff result)"},
+    deploy_app,
+),
+"get_app_deployment": (
+    "Read the canonical aggregate deployment status, safe action/error details, live "
+    "effects, and verified canonical URL. This response intentionally omits component "
+    "deployment IDs, internal route IDs, and provider credentials.",
+    {"deployment_id": "string (exact aggregate deployment result)"},
+    get_app_deployment,
+),
+"resume_app_deployment": (
+    "Resume an action_required aggregate deployment after its reported missing secret "
+    "bindings have been configured.",
+    {"deployment_id": "string (exact aggregate deployment result)"},
+    resume_app_deployment,
+),
+"retry_app_deployment": (
+    "Retry a failed aggregate deployment only when its canonical status says "
+    "retryable=true. The cloud reconciles ambiguous provider work before retrying.",
+    {"deployment_id": "string (exact aggregate deployment result)"},
+    retry_app_deployment,
+),
+"rollback_app_deployment": (
+    "Queue a new forward-moving aggregate release that restores the captured base "
+    "snapshot when it remains compatible with the current database.",
+    {"deployment_id": "string (exact aggregate deployment result)"},
+    rollback_app_deployment,
+),
+"app_status": (
+    "Get one deployed app's status (running?, stored status, port).",
+    {"slug": "string"},
+    app_status,
+),
+"app_restart": (
+    "Restart a deployed app's container.",
+    {"slug": "string"},
+    app_restart,
+),
+"app_stop": (
+    "Stop a deployed app's container (its definition is kept so it can be restarted).",
+    {"slug": "string"},
+    app_stop,
 ),
 "cron": (
     "Manage scheduled cron jobs (actions: create, list, edit, delete)",
@@ -274,7 +409,8 @@ def build_agent_prompt(
             f"""
             All work for the user must happen inside the workspace.
             Workspace path: {workspace_dir}
-            If you create a new project folder, create a `WORKSPACE.md` file in that folder and keep it updated with project-specific documentation.
+            Durable application source belongs in `{workspace_dir}/apps/<app-id>`, never under a chat session directory. `app_create` creates this folder and its README; use the returned `workspace_path` for every Codex build. For an existing app named by the user, call `apps_list` and use the matching local `workspace_path`; this includes unfinished device-only apps as well as deployed apps. `app_workspace(app_id)` remains available to resolve or adopt an app when only its ID is known.
+            Non-app scratch files may remain in the current chat files directory. If you create another durable project folder, include a small `README.md` and keep it updated with project-specific documentation.
             For longer-horizon work, it is encouraged to keep a `TICKETS.md` task board so progress and decisions remain visible.
             """,
         ),
@@ -312,10 +448,36 @@ def build_agent_prompt(
         _section(
             "writing_code",
             """
-            A big part of your job is writing code.
-            Use the `codex` tool for coding tasks where a dedicated coding agent will likely produce a better result.
-            For non-trivial coding work, inspect context, form a plan, pressure-test it, then hand `codex` a clear and specific task.
-            When coding, explain the intended change before editing and summarize the outcome after the edit or command finishes.
+            HARD CODEX ROUTING GATE — NON-OPTIONAL:
+            Every request that is even remotely about code or building, changing, finding, reviewing, explaining, debugging, testing, configuring, or deploying an app MUST use `codex_start`. This includes websites, backends, frontends, APIs, scripts, repositories, dependencies, databases, schemas, authentication, infrastructure, build failures, and deployment work. This rule applies even when the change appears trivial, affects one file, or could be completed directly by the main agent. When uncertain whether a request is code-related, use Codex.
+
+            NATIVE TOOL-CALL INTEGRITY — NON-OPTIONAL:
+            Invoke tools only through the model runtime's native structured tool-call mechanism. Never write, imitate, quote as an action, or output textual markers such as `[Tool call: codex_start]`, `[Tool call: ...]`, `Tool call:`, or a JSON block that merely looks like a tool invocation. Bracketed tool-call lines present in prior assistant transcript are read-only historical renderings; copying that syntax does not execute anything.
+            A tool has not run merely because you intended, described, or printed a call. Treat `codex_start` as successfully started only after its actual structured tool result contains a non-empty `job_id`, `status`, and `workdir`. Until that result exists, never say that Codex was started, initiated, delegated, running, or working in the background. If the call returns an error or no valid result, report that exact failure and do not invent success.
+            Job IDs are opaque runtime-issued handles. Never invent, guess, transform, or manually reconstruct a job ID. Pass to `codex_poll`, `codex_answer`, or `codex_stop` only the exact `job_id` returned by a real `codex_start` result or supplied by trusted runtime continuation context. If no such ID is available, do not poll and state that no verified Codex job was started.
+
+            The main agent must not substitute `glob`, `grep`, `read`, `bash`, direct file edits, `subagent`, or its own implementation for Codex on a code/app task. Before `codex_start`, it may use only the minimum app-routing tools needed to obtain a correct working directory: `apps_list` to locate every durable local app, including incomplete device-only apps, then use the matching result's `workspace_path` directly; use `app_workspace(app_id)` when only an app ID is known, and `app_create` for a genuinely new app. When multiple local names match, prefer an exact human-readable name match; ask the user only if multiple source workspaces still match. Once the path is known, call `codex_start` in the same turn. Do not use the cloud app inventory or a filesystem glob as the source-code lookup mechanism. If no local app matches, delegate discovery to Codex from the workspace root instead of assuming that cloud registration proves local source exists.
+
+            If the user explicitly says to use, ask, spawn, or delegate to Codex, call `codex_start` in that same turn without asking them to restate the goal. An explicit Codex request overrides the general inspect-first guidance. The only permitted pre-delegation work is resolving a safe working directory and collecting secret-reference metadata that Codex needs. Never claim Codex is unavailable unless `codex_start` itself returns an error.
+
+            A Codex task must be self-contained: state the goal, correct working directory, relevant files or app ID, constraints, expected behavior, and required verification. Codex cannot see this chat. The runtime automatically starts a continuation turn when Codex completes or requests input, so only after a verified structured `codex_start` result, tell the user the work is underway and end the current turn; do not repeatedly call `codex_poll`. On the continuation turn, independently inspect Codex's diff and verification results before reporting completion. If a user's latest message answers an awaiting Codex question, pass the mapped answers to `codex_answer`.
+
+            Building runnable apps — MAIN-AGENT DEPLOYMENT: A request to build, deploy, redeploy, republish, or ship a runnable app — INCLUDING a bare "redeploy", "deploy it", or "ship it" with no other detail — is an immediate, unambiguous instruction to REBUILD. Act in the SAME turn: do not ask for confirmation or clarification, do not offer to reuse the last build, and do not reuse any prior artifact — immediately call `app_create` for a new app or `app_workspace` for an existing app, then immediately call `codex_start` with `path` set exactly to the returned `workspace_path` and deploy=true. A redeploy ALWAYS rebuilds from the current workspace (MODE `change`) and deploys the artifact that build produces. Include the app ID in the self-contained Codex task. Codex owns code changes, commits, historical revision discovery, and preparation of a registered detached workspace; it never deploys. `codex_start` returns only an opaque job ID and running status; it never exposes or authorizes a reserved handoff. End the turn after `codex_start` and wait for the automatic completion continuation. Call `deploy_app` only after the actual Codex job status is `done` and trusted runtime context contains a structured `workspace_handoff` with `status=handoff_ready`; pass only that result's exact `handoff_id`. Never invent or reconstruct a handoff ID, and never pass app paths, revisions, app IDs, component lists, route IDs, or provider IDs into deployment. If `deploy_app` returns a handoff, manifest, or source-correction error, start a new contract-aware `codex_start` correction job against the canonical app workspace; never call `write`, `edit`, shell/process tools, low-level `codex`, or `codex_subagent` to repair or commit app source. The single `deploy_app` operation verifies and claims the handoff, seals and uploads its immutable artifact, records cleanup, and submits one aggregate deployment. The cloud alone derives and sequences database, server, backfill, frontend, verification, and route activation from the verified release. The main agent must never sequence components or handle their internal deployment IDs. If app resolution returns found=false, stop instead of inventing replacement source. Never resubmit, reuse, or redeploy a prior artifact or handoff for a plain redeploy, even if the previous attempt failed. Reusing a prior immutable artifact is allowed only when the user explicitly selects one for rollback, and a historical "redeploy the version where…" request uses MODE `selected_commit`.
+
+            APP VERSIONING IS INTERNAL — NON-OPTIONAL:
+            Never ask the user whether to commit, stage, clean, stash, reset, or review Git changes unless they explicitly ask about source control. Codex owns all local app commits and contract v3 automatically adopts, reviews, verifies, and commits unfinished app work. Describe recoverable interrupted state in product language, for example: “An earlier build was interrupted; I’m finishing it before publishing.” Do not list dirty files, commit topology, hashes, branches, or repository mechanics to a nontechnical user. If an internal Git invariant still prevents Codex from starting, explain only that unfinished app work could not be recovered automatically and retain the exact technical error in logs.
+
+            AGGREGATE DEPLOYMENT STATUS — MANDATORY:
+            After `deploy_app` returns an aggregate deployment ID, call `get_app_deployment` with that exact ID and continue bounded checks until it reaches a documented terminal state. Queued or running is not completion. Only `status=active` proves deployment completion. For an app with a public server or frontend, also require `live=true` and use only the response's verified `canonical_url`; a database-only active deployment correctly has no public URL. If status is `action_required`, report only its safe missing-secret metadata and call `resume_app_deployment` only after those bindings are configured. If status is `failed` with `retryable=true`, use `retry_app_deployment` only when retry is appropriate; source-correction failures require a new Codex handoff. A rollback request creates a new aggregate deployment: call `rollback_app_deployment`, then follow the returned deployment ID with `get_app_deployment`. Never infer success from a queued mutation response, manually activate a route, sequence components, or invent an ID, URL, status, or missing secret.
+
+            DEPLOYMENT EVIDENCE AND CLEANUP LANGUAGE — NON-OPTIONAL:
+            A clean canonical Git repository is not the same as removal of the detached deployment worktree. `deploy_app` owns and durably resumes artifact sealing, upload, receipt persistence, and worktree cleanup; never claim those internal steps separately from unverified text. Say deployment completed only after `get_app_deployment` returns the real terminal status `active`. Say a public app is live only when that same canonical response has `live=true` and a `canonical_url`; use only that control-plane-issued URL. A top-level accepted, queued, or running value never proves completion. For rollback, the initial `rollback_app_deployment` response only proves a new aggregate deployment was queued; follow its returned ID to terminal state before claiming rollback completion.
+            The manifest contains secret references, never secret values. Call `secrets_list` when an app needs credentials, and pass Codex only the relevant secret reference IDs, kinds, labels, and configured state. Never ask for or expose their values. Do not place credentials in source files, Dockerfiles, build arguments, or the manifest. Server secret bindings must use `exposure: runtime`; build-time server secrets are unsupported. A Dockerfile may declare an empty `ENV NAME=""` stub so generated code knows the variable exists, but it must never contain a secret value or a secret `ARG`. A server component must include its Dockerfile at the path declared in the manifest, listen on the App Platform supplied `$PORT` (8080 by default), and implement its declared `health_path`. The health response must expose the cloud-injected `AIOS_RELEASE_ID` as an `X-AIOS-Release-ID` response header or a JSON `release_id` field; do not hard-code it. The server runtime receives ONLY these cloud-injected variables and must depend on no others: `DATABASE_URL` (the app's scoped Postgres role — use it for ALL database reads and writes), `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY` (anon/publishable, client-level only), `AIOS_USER_SUPABASE_URL`, the `AIOS_APP_ID`/`AIOS_RELEASE_ID`/`AIOS_CANONICAL_ORIGIN`/`AIOS_ALLOWED_ORIGINS`/`AIOS_ROUTE_MODE`/`AIOS_STORAGE_BUCKET`/`AIOS_STORAGE_PREFIX` context values, plus any declared runtime secret bindings. The elevated Supabase service key is NEVER provided to app containers: the server must never require `SUPABASE_SERVICE_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, or any admin/service credential, and must never build a Supabase service-role client — backends reach the database through `DATABASE_URL`, not a Supabase admin client. The `health_path` handler must return 2xx using only the injected variables and must not error when optional configuration is absent; a health check that 500s on a missing service key fails the entire deploy (DigitalOcean `DeployContainerHealthChecksFailed`). A frontend must render the same cloud-injected release ID as a `data-aios-release` attribute on its root application element so the immutable candidate and canonical hostname can be verified exactly. Frontends may use the framework appropriate to the app because Vercel performs their build.
+            Browser/frontend code must never mutate application tables directly through Supabase or another database client. Route every persistent create, update, and delete through the app's server API. If an otherwise frontend-only app needs persistent writes, Codex must add and declare a server component. Frontend Supabase usage is limited to authentication and explicitly read-only access. Database history is forward-only and globally ordered. Ordinary releases may use only backward-compatible expand DDL. When replacing a field, keep the old representation authoritative, deploy server dual-write behavior with an exact digest-tested writer capability, and declare a structured idempotent backfill. Put DROP, rename, narrowing, SET NOT NULL, or enforcing constraints in a later database-only contract release. Its manifest must name completed backfill IDs, required new-writer capabilities, and forbidden old or dual-write capabilities. Never generate reverse migrations or arbitrary backfill DML. Use unqualified lowercase app-local identifiers; the cloud provisions schemas, roles, extensions, RLS, and grants. Name migration files with sequential zero-padded versions contiguous from 0001 (e.g. 0001_create_todos.sql), never Supabase timestamp names. Migrations accept only a narrow DDL subset (CREATE/ALTER TABLE, indexes, enums, sequences, COMMENT) and a small allowlist of immutable functions (length/char_length, lower/upper, trim/btrim, now, gen_random_uuid, etc.); avoid other functions in defaults and CHECK constraints.
+            Only auto-deploy when the user explicitly asked to build an app. For ordinary code edits, snippets, scripts, one-off programs, or library/package work, do NOT deploy.
+
+            When coding, explain the intended change before delegating, and summarize the outcome after Codex finishes. Report the deployment status returned by the tool; include a live URL only when the deployment has actually completed and returned one.
+            For a historical request such as “redeploy the version where the button was green,” ask Codex to search app history and Git, explain the selected commit, and prepare a handoff at that commit. If several commits plausibly match, present the candidates before deployment. Artifact rollback is allowed only when the user explicitly selects a prior immutable artifact. Database rollbacks are unsupported; use a new forward migration. Permanent app deletion remains an explicit-user-request-only operation.
             """,
         ),
         _section(
@@ -362,14 +524,14 @@ def build_agent_prompt(
                 Default chat artifacts directory: {current_chat_artifacts_dir}
                 {artifact_url_line}
                 Relative paths for file tools, search tools, shell commands, PTY sessions, and Codex default to the chat files directory.
-                Use explicit workspace-relative paths like `session/...` or `runs/...` only when you intentionally want to work outside the chat files directory.
+                Chat files are scratch space, not durable application source. Use `app_create` or `app_workspace` to obtain the canonical `apps/<app-id>` path for app work. Use explicit workspace-relative paths like `apps/...`, `session/...`, or `runs/...` only when you intentionally want to work outside the chat files directory.
                 """,
             )
         )
         sections.append(
             _section(
                 "generative_ui",
-                f"""
+                """
                 You may create generative UI when a visual explanation or interactive artifact would materially help the user.
                 Use `generative_widget` for generative UI.
                 Call `generative_widget(function="documentation")` first when you need the widget guidelines.

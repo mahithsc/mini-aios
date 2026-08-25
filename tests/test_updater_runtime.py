@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 
 from aios_core import runtime_control
 from aios_core.runtime_control import RuntimeControl, RuntimeDrainingError
-from server import updater
+from server.routes import updater
 
 
 def test_runtime_control_persists_drain_across_instances(tmp_path: Path) -> None:

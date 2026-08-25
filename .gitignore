@@ -1,9 +1,12 @@
 .env
+.DS_Store
 __pycache__/
 *.pyc
 .venv/
 .dev/
 dist/
+.pytest_cache/
+.ruff_cache/
 
 # sessions
 session/
@@ -24,3 +27,8 @@ cron_logs/
 
 # local workspace
 workspace/
+uploads/
+evals/scorecard.json
+
+# git linked worktrees
+.worktrees/
