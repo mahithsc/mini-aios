@@ -76,6 +76,99 @@ def test_cloud_client_enqueues_tiered_pipeline() -> None:
     assert result["id"] == "pip_cloud123"
 
 
+def test_cloud_client_submits_and_reads_aggregate_deployment() -> None:
+    requests: list[tuple[str, str, dict | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content) if request.content else None
+        requests.append((request.method, request.url.path, payload))
+        assert request.headers["authorization"] == "Bearer device-token"
+        if request.method == "POST" and request.url.path.endswith(
+            "/aggregate-deployments"
+        ):
+            assert request.headers["idempotency-key"] == "aggregate-key"
+            return httpx.Response(
+                202,
+                json={
+                    "contract_version": 1,
+                    "ok": True,
+                    "deployment_id": "dep_cloud123",
+                    "status": "queued",
+                },
+            )
+        return httpx.Response(200, json={"deployment_id": "dep_cloud123"})
+
+    client = CloudDeployClient(
+        base_url="https://cloud.example",
+        device_token="device-token",
+        client_factory=lambda: httpx.Client(
+            transport=httpx.MockTransport(handler)
+        ),
+    )
+
+    accepted = client.enqueue_aggregate_deployment(
+        app_id="app_cloud123",
+        artifact_id="art_cloud123",
+        source_commit="abc123",
+        idempotency_key="aggregate-key",
+    )
+    client.get_aggregate_deployment("dep_cloud123")
+    client.resume_aggregate_deployment("dep_cloud123")
+    client.retry_aggregate_deployment("dep_cloud123")
+
+    assert accepted["deployment_id"] == "dep_cloud123"
+    assert requests == [
+        (
+            "POST",
+            "/v1/apps/app_cloud123/aggregate-deployments",
+            {"artifact_id": "art_cloud123", "source_commit": "abc123"},
+        ),
+        ("GET", "/v1/aggregate-deployments/dep_cloud123", None),
+        ("POST", "/v1/aggregate-deployments/dep_cloud123/resume", None),
+        ("POST", "/v1/aggregate-deployments/dep_cloud123/retry", None),
+    ]
+
+
+def test_cloud_client_preserves_canonical_aggregate_error() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            409,
+            json={
+                "contract_version": 1,
+                "ok": False,
+                "status": "rejected",
+                "error_code": "deployment_in_progress",
+                "error_message": "Another deployment is running",
+                "retryable": True,
+                "deployment_id": "dep_existing123",
+                "failing_stage": None,
+                "diagnostic_id": None,
+            },
+        )
+
+    client = CloudDeployClient(
+        base_url="https://cloud.example",
+        device_token="device-token",
+        client_factory=lambda: httpx.Client(
+            transport=httpx.MockTransport(handler)
+        ),
+    )
+
+    with pytest.raises(CloudDeployError) as caught:
+        client.enqueue_aggregate_deployment(
+            app_id="app_cloud123",
+            artifact_id="art_cloud123",
+            source_commit="abc123",
+        )
+
+    assert caught.value.error_code == "deployment_in_progress"
+    assert caught.value.retryable is True
+    assert caught.value.deployment_id == "dep_existing123"
+    assert caught.value.status == "rejected"
+    assert caught.value.failing_stage is None
+    assert caught.value.diagnostic_id is None
+
+
 def test_cloud_client_prepares_activates_and_reads_app_route() -> None:
     requests: list[tuple[str, str, dict | None]] = []
 
@@ -483,6 +576,40 @@ def test_cloud_client_deployment_lifecycle_requests() -> None:
     ]
 
 
+def test_cloud_client_aggregate_lifecycle_requests() -> None:
+    requests: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, request.url.path))
+        return httpx.Response(
+            200,
+            json={
+                "contract_version": 1,
+                "ok": True,
+                "deployment_id": "dep_aggregate123",
+                "status": "queued",
+            },
+        )
+
+    client = CloudDeployClient(
+        base_url="https://cloud.example",
+        device_token="device-token",
+        client_factory=lambda: httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    client.get_aggregate_deployment("dep_aggregate123")
+    client.resume_aggregate_deployment("dep_aggregate123")
+    client.retry_aggregate_deployment("dep_aggregate123")
+    client.rollback_aggregate_deployment("dep_aggregate123")
+
+    assert requests == [
+        ("GET", "/v1/aggregate-deployments/dep_aggregate123"),
+        ("POST", "/v1/aggregate-deployments/dep_aggregate123/resume"),
+        ("POST", "/v1/aggregate-deployments/dep_aggregate123/retry"),
+        ("POST", "/v1/aggregate-deployments/dep_aggregate123/rollback"),
+    ]
+
+
 def test_legacy_local_deploy_is_disabled_by_default(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -516,6 +643,7 @@ def test_cloud_mcp_deploys_nearest_manifest_root_from_nested_component(
             return {"id": "dep_cloud123", "status": "queued"}
 
     monkeypatch.chdir(backend)
+    monkeypatch.setenv("AIOS_ENABLE_LEGACY_COMPONENT_MUTATIONS", "1")
     monkeypatch.setattr(mcp_server, "CloudDeployClient", FakeCloudClient)
 
     result = mcp_server.deploy_server()
@@ -525,6 +653,24 @@ def test_cloud_mcp_deploys_nearest_manifest_root_from_nested_component(
         "tool": "get_deployment_status",
         "deployment_id": "dep_cloud123",
     }
+
+
+def test_cloud_mcp_legacy_component_mutations_are_disabled_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AIOS_ENABLE_LEGACY_COMPONENT_MUTATIONS", raising=False)
+    monkeypatch.setattr(
+        mcp_server,
+        "CloudDeployClient",
+        lambda: pytest.fail("disabled legacy mutation reached the cloud"),
+    )
+
+    assert mcp_server.deploy_database()["error_code"] == (
+        "legacy_component_mutation_disabled"
+    )
+    assert mcp_server.deploy_server()["retryable"] is False
+    assert mcp_server.deploy_frontend()["status"] == "error"
+    assert mcp_server.deploy_app_pipeline()["status"] == "error"
 
 
 def test_mcp_get_app_info_returns_cloud_endpoint_registry(

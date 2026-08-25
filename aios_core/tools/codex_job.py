@@ -45,7 +45,6 @@ from ..app_checkpoint import (
 )
 from ..deploy.manifest import (
     ManifestValidationError,
-    find_deployment_root,
     load_deployment_manifest,
 )
 from ..deploy.worktree_handoff import (
@@ -89,14 +88,6 @@ def set_lifecycle_sink(sink: _LifecycleSink | None) -> None:
     _lifecycle_sink = sink
 
 
-def _deploy_mcp_config() -> str:
-    return (
-        'mcp_servers.deploy={command="' + sys.executable + '",'
-        'args=["-m","aios_core.deploy.mcp_server"],'
-        'env={PYTHONPATH="' + _REPO_ROOT + '"}}'
-    )
-
-
 SAFETY_CAP_SECONDS = float(os.getenv("AIOS_CODEX_SAFETY_CAP", "1800"))
 MAX_ACTIVE_JOBS = int(os.getenv("AIOS_CODEX_MAX_JOBS", "6"))
 RPC_TIMEOUT_SECONDS = float(os.getenv("AIOS_CODEX_RPC_TIMEOUT", "30"))
@@ -104,36 +95,12 @@ MAX_EVENT_TEXT_CHARS = int(os.getenv("AIOS_CODEX_EVENT_TEXT_LIMIT", "50000"))
 MAX_STDERR_CHARS = int(os.getenv("AIOS_CODEX_STDERR_LIMIT", "100000"))
 RETENTION_DAYS = int(os.getenv("AIOS_CODEX_RETENTION_DAYS", "30"))
 MAX_RECOVERY_ATTEMPTS = int(os.getenv("AIOS_CODEX_MAX_RECOVERIES", "2"))
-MAX_DEPLOY_FOLLOWUPS = int(os.getenv("AIOS_CODEX_MAX_DEPLOY_FOLLOWUPS", "2"))
 MAX_APP_HANDOFF_FOLLOWUPS = int(os.getenv("AIOS_CODEX_MAX_HANDOFF_FOLLOWUPS", "2"))
 RECOVERY_BACKOFF_BASE_SECONDS = float(
     os.getenv("AIOS_CODEX_RECOVERY_BACKOFF_BASE", "0.5")
 )
 _ACTIVE_STATUSES = {"running", "awaiting_input"}
 _TERMINAL_STATUSES = {"done", "error", "cancelled"}
-_DEPLOY_TOOL_BY_COMPONENT = {
-    "database": "deploy_database",
-    "server": "deploy_server",
-    "frontend": "deploy_frontend",
-}
-
-
-def _deployment_contract_task(task: str) -> str:
-    """Attach the non-optional contract for a deploy-enabled Codex run."""
-
-    return f"""{task.strip()}
-
-AIOS CLOUD DEPLOYMENT CONTRACT (MANDATORY)
-The user requested a real cloud deployment; building files alone is not completion.
-1. Work from the app root containing aios.deploy.yaml. Create or correct that manifest so it declares every component this task actually builds.
-2. Use only the tools on the `deploy` MCP server for deployment. Never use built-in hosting/deployment tools or provider CLIs.
-3. Call every matching tool for every declared component, in dependency order: deploy_database, then deploy_server, then deploy_frontend. Skip only components that are absent from the manifest. A dependent component must not be enqueued merely because its prerequisite returned a deployment ID: wait until the database is active before calling deploy_server, and wait until the server is active before calling deploy_frontend.
-4. A queued/building response with a deployment ID proves only that the deployment was created, not that its dependents are ready. Call check_app_status with the manifest app_id to inspect every component, its queue/build/failure state, latest event, and artifact upload/verification state. Use get_deployment_status and get_deployment_events for deeper per-job diagnostics. If a prerequisite fails or requires user action, report that state and do not enqueue its dependents. Do not wait forever on infrastructure that remains queued.
-5. If a deploy call returns an actionable artifact/manifest validation error, fix the artifact and retry the same deploy tool. Treat secrets as blockers only when the AIOS tool itself returns awaiting_secrets; do not invent a secret requirement.
-6. Do not finish with 'deployment was not performed.' Before finishing, report each deploy tool called, its deployment ID, and its current status. If an AIOS tool still cannot create a deployment, report its exact response.
-"""
-
-
 def _checkpoint_contract_block(contract: dict[str, Any]) -> str:
     """Render the canonical model schema and pre-commit validator for Codex."""
 
@@ -214,6 +181,7 @@ Choose exactly one completion mode:
 MODE `change` — use when this task changes app source:
 1. If captured base is the bootstrap placeholder, create one baseline root commit B from the untouched existing app files before making task changes. Otherwise B is the captured base above.
 2. Make the requested change. Update README.md only when behavior, setup, recovery, or structure changed. Keep aios.deploy.yaml accurate and store only environment names and secret-reference IDs, never secret values.
+   Browser/frontend code must not mutate application tables directly through Supabase or another database client. Route persistent create, update, and delete operations through the app's server API. If the UI needs persistent writes, include and declare a server component. Frontend Supabase usage is limited to authentication and explicitly read-only access.
 3. Append a timestamped human narrative to HISTORY.md describing the major change and verification. Create substantive single-parent commit C. C's parent must be B.
 4. Resolve C's full commit and tree OIDs. Append a checkpoint entry to HISTORY.md containing the full C OID and write .aios/checkpoints/{contract["job_id"]}.json using the exact checkpoint schema and successful preflight below. Create metadata-only single-parent commit M. M may change only HISTORY.md and that exact checkpoint file, and its parent must be C. Leave the canonical app on the captured branch at clean HEAD=M.
 5. Create the reserved workspace with: git worktree add --detach {contract["workspace_path"]} <full-C-oid>
@@ -311,6 +279,9 @@ Choose exactly one completion mode:
 MODE `change` — use for a current-state app change (not a historical redeploy):
 1. If captured base is the bootstrap placeholder, create one baseline root commit B from the untouched existing app files before making task changes. Otherwise B is the captured base above.
 2. Finish the requested and pre-existing app work. Keep README.md and aios.deploy.yaml accurate; store only environment names and secret-reference IDs, never secret values.
+   Browser/frontend code must not mutate application tables directly through Supabase or another database client. Route persistent create, update, and delete operations through the app's server API. If the UI needs persistent writes, include and declare a server component. Frontend Supabase usage is limited to authentication and explicitly read-only access.
+   A server component receives ONLY these cloud-injected environment variables: `DATABASE_URL` (the app's scoped Postgres role — use it for all database reads and writes), `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY` (anon/publishable, client-level only), `AIOS_USER_SUPABASE_URL`, `AIOS_APP_ID`, `AIOS_RELEASE_ID`, `AIOS_CANONICAL_ORIGIN`, `AIOS_ALLOWED_ORIGINS`, `AIOS_ROUTE_MODE`, `AIOS_STORAGE_BUCKET`, `AIOS_STORAGE_PREFIX`, plus any declared runtime secret bindings. The platform NEVER injects the Supabase service key: never require `SUPABASE_SERVICE_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, or any admin/service credential, and never construct a Supabase service-role client — reach the database through `DATABASE_URL`. The server must listen on `$PORT` (8080) and its `health_path` must return 2xx using only the injected variables and must not error when optional config is absent; a health check that 500s on a missing service key fails the entire deploy.
+   Use manifest-v2 forward-only database changes: compatible expand DDL first; old-authoritative server dual writes with an exact declared writer capability; then a structured, idempotent backfill. Put removal, rename, narrowing, SET NOT NULL, and enforcement in a later database-only contract release. That contract must declare completed backfill IDs plus required and forbidden writer capabilities. Do not create reverse migrations or arbitrary SQL/DML backfills. Name migration files with sequential zero-padded versions contiguous from 0001 (e.g. 0001_create_todos.sql), never Supabase timestamp names. Migrations accept only a narrow DDL subset (CREATE/ALTER TABLE, indexes, enums, sequences, COMMENT) and an allowlist of immutable functions (length/char_length, lower/upper, trim/btrim, now, gen_random_uuid, etc.); avoid other functions in defaults and CHECK constraints.
 3. Append a UTC ISO-8601 timestamped entry to HISTORY.md containing this exact job ID, the rollback base B, a plain-language summary, important files, and verification performed. Include `job_id: {contract["job_id"]}` and `rollback_base: <full-B-oid>` literally so the host can validate the record.
 4. Commit all durable app work, including HISTORY.md, leaving a clean source tip C. C may be one or more new linear, non-merge commits descending from B. Do not create a later metadata-only commit. Canonical HEAD must equal C.
 5. Resolve C's full commit and tree OIDs and create the reserved workspace with: git worktree add --detach {contract["workspace_path"]} <full-C-oid>
@@ -566,31 +537,6 @@ def _host_checkpoint(
     }
 
 
-def _mcp_result_payload(result: Any) -> dict[str, Any] | None:
-    """Extract a JSON object from an app-server MCP result envelope."""
-
-    if not isinstance(result, dict):
-        return None
-    structured = result.get("structuredContent")
-    if isinstance(structured, dict):
-        nested = structured.get("result")
-        return nested if isinstance(nested, dict) else structured
-    content = result.get("content")
-    if isinstance(content, list):
-        for block in content:
-            if not isinstance(block, dict) or block.get("type") != "text":
-                continue
-            try:
-                payload = json.loads(str(block.get("text") or ""))
-            except json.JSONDecodeError:
-                continue
-            if isinstance(payload, dict):
-                return payload
-    # Keeping direct dictionaries supported makes the protocol adapter tolerant
-    # of lightweight MCP clients and deterministic test servers.
-    return result
-
-
 def _process_identity(pid: int) -> str | None:
     """Return a PID-reuse-safe identity for a locally running process."""
 
@@ -694,18 +640,9 @@ class CodexJob:
         self._stderr_chunks: list[str] = []
         self._finishing = False
         self._recovery_requested = False
-        restored_deploy_state = deploy_state or {}
-        self._deploy_tools_called = {
-            str(tool) for tool in restored_deploy_state.get("called", [])
-        }
-        self._deploy_tools_enqueued = {
-            str(tool) for tool in restored_deploy_state.get("enqueued", [])
-        }
-        restored_results = restored_deploy_state.get("last_results")
-        self._deploy_last_results = (
-            dict(restored_results) if isinstance(restored_results, dict) else {}
-        )
-        self._deploy_followups = int(restored_deploy_state.get("followups") or 0)
+        # ``deploy_state`` is accepted only so pre-cutover durable records can
+        # still be recovered. Codex no longer receives deployment mutation tools.
+        del deploy_state
         self._app_handoff_followups = int(
             (self.app_contract or {}).get("followups") or 0
         )
@@ -973,24 +910,6 @@ class CodexJob:
         item = params.get("item")
         if not isinstance(item, dict):
             return
-        if method == "item/completed" and item.get("type") == "mcpToolCall":
-            server = str(item.get("server") or "")
-            tool = str(item.get("tool") or item.get("name") or "")
-            if server == "deploy" and tool in _DEPLOY_TOOL_BY_COMPONENT.values():
-                with self._lock:
-                    self._deploy_tools_called.add(tool)
-                    payload = _mcp_result_payload(item.get("result"))
-                    self._deploy_last_results[tool] = (
-                        payload
-                        or item.get("error")
-                        or {"status": str(item.get("status") or "unknown")}
-                    )
-                    deployment_id = payload.get("id") if payload else None
-                    if isinstance(deployment_id, str) and deployment_id.startswith(
-                        "dep_"
-                    ):
-                        self._deploy_tools_enqueued.add(tool)
-                    self._persist_deploy_state()
         event_type = "item.started" if method.endswith("started") else "item.completed"
         for desc in translate_codex_event(
             {"type": event_type, "item": _normalize_app_server_item(item)}
@@ -1149,40 +1068,6 @@ class CodexJob:
                         "Codex did not satisfy the mandatory AIOS app handoff "
                         f"contract after {MAX_APP_HANDOFF_FOLLOWUPS} follow-up turns: "
                         f"{app_issue}"
-                    ),
-                )
-                return
-            issue = self._deployment_guard_issue()
-            if issue is not None:
-                if self._deploy_followups < MAX_DEPLOY_FOLLOWUPS:
-                    self._deploy_followups += 1
-                    self._persist_deploy_state()
-                    self._append_event(
-                        {
-                            "kind": "deployment_guard",
-                            "output": issue,
-                            "attempt": self._deploy_followups,
-                        }
-                    )
-                    self._emit(
-                        "codex.progress",
-                        {
-                            "kind": "deployment_guard",
-                            "phase": "continuing",
-                            "detail": issue[:500],
-                        },
-                    )
-                    threading.Thread(
-                        target=self._start_deploy_followup,
-                        args=(issue,),
-                        daemon=True,
-                    ).start()
-                    return
-                self._finish(
-                    "error",
-                    error=(
-                        "Codex did not satisfy the mandatory AIOS deployment "
-                        f"contract after {MAX_DEPLOY_FOLLOWUPS} follow-up turns: {issue}"
                     ),
                 )
                 return
@@ -1809,93 +1694,6 @@ class CodexJob:
         except Exception as exc:
             self._finish("error", error=f"Could not continue Codex for handoff: {exc}")
 
-    def _deployment_guard_issue(self) -> str | None:
-        if not self.enable_deploy:
-            return None
-        root = find_deployment_root(self.workdir)
-        if root is None:
-            return (
-                "No aios.deploy.yaml was found in the working directory or its "
-                "ancestors. Create the manifest at the app root and perform the "
-                "matching AIOS MCP deployments."
-            )
-        try:
-            manifest = load_deployment_manifest(root)
-        except ManifestValidationError as exc:
-            return f"The deployment manifest is invalid: {exc}"
-        required = {
-            tool
-            for component, tool in _DEPLOY_TOOL_BY_COMPONENT.items()
-            if getattr(manifest, component) is not None
-        }
-        with self._lock:
-            uncalled = sorted(required - self._deploy_tools_called)
-            not_enqueued = sorted(required - self._deploy_tools_enqueued)
-            last_results = {
-                tool: self._deploy_last_results.get(tool) for tool in not_enqueued
-            }
-        if not not_enqueued:
-            return None
-        if uncalled:
-            detail = f"were not made: {', '.join(uncalled)}"
-        else:
-            detail = "did not return a deployment ID: " + ", ".join(not_enqueued)
-            detail += ". Last AIOS responses: " + json.dumps(
-                last_results, default=str, sort_keys=True
-            )
-        return (
-            f"Manifest {root / 'aios.deploy.yaml'} requires these AIOS MCP calls "
-            f"that {detail}. Call them now in database, "
-            "server, frontend dependency order and report their exact responses."
-        )
-
-    def _persist_deploy_state(self) -> None:
-        with self._lock:
-            deploy_state = {
-                "called": sorted(self._deploy_tools_called),
-                "enqueued": sorted(self._deploy_tools_enqueued),
-                "followups": self._deploy_followups,
-                "last_results": dict(self._deploy_last_results),
-            }
-        self.store.update(
-            self.id,
-            deploy_state=deploy_state,
-        )
-
-    def _start_deploy_followup(self, issue: str) -> None:
-        try:
-            thread_id = self.thread_id
-            if not thread_id:
-                raise RuntimeError("Codex thread id is unavailable")
-            with self._lock:
-                self._final_message = None
-            result = self._rpc(
-                "turn/start",
-                {
-                    "threadId": thread_id,
-                    "input": [
-                        {
-                            "type": "text",
-                            "text": (
-                                "The host rejected completion because the mandatory "
-                                f"AIOS deployment postcondition is unmet. {issue} "
-                                "Continue in this same workspace. Do not merely explain "
-                                "what should be called: make the required deploy MCP calls."
-                            ),
-                            "text_elements": [],
-                        }
-                    ],
-                },
-            )
-            turn = result.get("turn") or {}
-            self.turn_id = str(turn.get("id") or self.turn_id or "") or None
-            self.store.update(self.id, turn_id=self.turn_id)
-            self._new.set()
-        except Exception as exc:
-            self._finish(
-                "error", error=f"Could not continue Codex for deployment: {exc}"
-            )
-
     def _finish(
         self, status: str, *, error: str | None = None, result: str | None = None
     ) -> None:
@@ -2102,6 +1900,14 @@ class CodexJobManager:
 
     @staticmethod
     def _command(enable_deploy: bool) -> list[str]:
+        # ``enable_deploy`` now means "prepare a deployable handoff" only.
+        # Provider mutation tools belong exclusively to the main-agent facade.
+        del enable_deploy
+        # The Codex-side deploy MCP server was removed in the aggregate cutover.
+        # Do not pass ``-c mcp_servers.deploy.enabled=false``: with no such server
+        # in the default config, that override instead materializes an
+        # ``mcp_servers.deploy`` entry with no transport, which newer Codex
+        # rejects ("invalid transport in mcp_servers.deploy").
         cmd = [
             "codex",
             "app-server",
@@ -2109,8 +1915,6 @@ class CodexJobManager:
             "--enable",
             "default_mode_request_user_input",
         ]
-        if enable_deploy:
-            cmd.extend(["-c", _deploy_mcp_config()])
         return cmd
 
     def start(
@@ -2808,7 +2612,6 @@ class CodexJobManager:
             f"{record.get('task')}"
         )
         capabilities = list(record.get("capabilities") or [])
-        legacy_cloud_deploy = "cloud_deploy" in capabilities
         app_contract = (
             dict(record.get("app_state") or {})
             if {
@@ -2834,12 +2637,12 @@ class CodexJobManager:
             job_id,
             str(record.get("task") or ""),
             str(record.get("workdir") or "."),
-            self._command(legacy_cloud_deploy),
+            self._command(False),
             model=record.get("model"),
             session_id=record.get("session_id"),
             parent_tool_call_id=record.get("parent_tool_call_id"),
             store=self.store,
-            enable_deploy=legacy_cloud_deploy,
+            enable_deploy=False,
             deploy_state=record.get("deploy_state"),
             app_contract=app_contract,
             worktree_registry=self._registry() if app_contract else None,

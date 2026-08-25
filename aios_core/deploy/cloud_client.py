@@ -23,6 +23,25 @@ DEFAULT_CLOUD_URL = "https://computer.winkapiserver.org"
 class CloudDeployError(RuntimeError):
     """A cloud deployment request could not be completed."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str | None = None,
+        retryable: bool | None = None,
+        deployment_id: str | None = None,
+        status: str | None = None,
+        failing_stage: str | None = None,
+        diagnostic_id: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.retryable = retryable
+        self.deployment_id = deployment_id
+        self.status = status
+        self.failing_stage = failing_stage
+        self.diagnostic_id = diagnostic_id
+
 
 def paired_device_token() -> str:
     """Load the token minted during device pairing from persistent storage."""
@@ -256,10 +275,43 @@ class CloudDeployClient:
             json={"artifact_id": artifact_id, "components": components},
         )
 
-    def get_deployment_pipeline(self, pipeline_id: str) -> dict[str, Any]:
+    def enqueue_aggregate_deployment(
+        self,
+        *,
+        app_id: str,
+        artifact_id: str,
+        source_commit: str,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Submit one immutable release to the aggregate coordinator."""
+        key = idempotency_key or f"device-{uuid.uuid4().hex}"
         return self._request_json(
-            "GET", f"/v1/deployment-pipelines/{pipeline_id}"
+            "POST",
+            f"/v1/apps/{app_id}/aggregate-deployments",
+            headers={"Idempotency-Key": key},
+            json={"artifact_id": artifact_id, "source_commit": source_commit},
         )
+
+    def get_aggregate_deployment(self, deployment_id: str) -> dict[str, Any]:
+        return self._request_json("GET", f"/v1/aggregate-deployments/{deployment_id}")
+
+    def resume_aggregate_deployment(self, deployment_id: str) -> dict[str, Any]:
+        return self._request_json(
+            "POST", f"/v1/aggregate-deployments/{deployment_id}/resume"
+        )
+
+    def retry_aggregate_deployment(self, deployment_id: str) -> dict[str, Any]:
+        return self._request_json(
+            "POST", f"/v1/aggregate-deployments/{deployment_id}/retry"
+        )
+
+    def rollback_aggregate_deployment(self, deployment_id: str) -> dict[str, Any]:
+        return self._request_json(
+            "POST", f"/v1/aggregate-deployments/{deployment_id}/rollback"
+        )
+
+    def get_deployment_pipeline(self, pipeline_id: str) -> dict[str, Any]:
+        return self._request_json("GET", f"/v1/deployment-pipelines/{pipeline_id}")
 
     def get_deployment(self, deployment_id: str) -> dict[str, Any]:
         return self._request_json("GET", f"/v1/deployments/{deployment_id}")
@@ -476,13 +528,60 @@ class CloudDeployClient:
         if response.is_success:
             return
         detail = ""
+        error_code = None
+        retryable = None
+        deployment_id = None
+        error_status = None
+        failing_stage = None
+        diagnostic_id = None
         try:
             payload = response.json()
-            if isinstance(payload, dict) and payload.get("detail"):
-                detail = f": {payload['detail']}"
+            if isinstance(payload, dict):
+                if isinstance(payload.get("error_message"), str):
+                    detail = f": {payload['error_message']}"
+                    error_code = (
+                        payload["error_code"]
+                        if isinstance(payload.get("error_code"), str)
+                        else None
+                    )
+                    retryable = (
+                        payload["retryable"]
+                        if isinstance(payload.get("retryable"), bool)
+                        else None
+                    )
+                    deployment_id = (
+                        payload["deployment_id"]
+                        if isinstance(payload.get("deployment_id"), str)
+                        else None
+                    )
+                    error_status = (
+                        payload["status"]
+                        if payload.get("status") in {"rejected", "error"}
+                        else None
+                    )
+                    failing_stage = (
+                        payload["failing_stage"]
+                        if isinstance(payload.get("failing_stage"), str)
+                        else None
+                    )
+                    diagnostic_id = (
+                        payload["diagnostic_id"]
+                        if isinstance(payload.get("diagnostic_id"), str)
+                        else None
+                    )
+                elif payload.get("detail"):
+                    detail = f": {payload['detail']}"
         except ValueError:
             pass
-        raise CloudDeployError(f"{message} (HTTP {response.status_code}){detail}")
+        raise CloudDeployError(
+            f"{message} (HTTP {response.status_code}){detail}",
+            error_code=error_code,
+            retryable=retryable,
+            deployment_id=deployment_id,
+            status=error_status,
+            failing_stage=failing_stage,
+            diagnostic_id=diagnostic_id,
+        )
 
 
 def _file_chunks(path: Path) -> Iterator[bytes]:

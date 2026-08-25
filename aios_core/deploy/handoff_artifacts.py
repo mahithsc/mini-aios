@@ -183,13 +183,19 @@ def create_uploaded_artifact_from_handoff(
         **receipt_data,
         cleanup_status=record.status,
     )
-    _persist_receipt(registry, receipt)
+    persist_artifact_handoff_receipt(registry, receipt)
     return receipt
 
 
-def _persist_receipt(
+def persist_artifact_handoff_receipt(
     registry: WorktreeRegistry, receipt: ArtifactHandoffReceipt
 ) -> None:
+    """Atomically persist a release receipt.
+
+    Crash-safe aggregate deployment writes a sealed receipt before disposable
+    checkout cleanup, then replaces it with the final removed receipt.  Legacy
+    readers intentionally continue to accept only the latter.
+    """
     directory = _receipt_directory(registry)
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     path = directory / f"{receipt.artifact_id}.json"
@@ -203,8 +209,17 @@ def _persist_receipt(
             os.fsync(handle.fileno())
         os.replace(temporary, path)
         os.chmod(path, 0o600)
+        directory_descriptor = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(directory_descriptor)
+        finally:
+            os.close(directory_descriptor)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+# Kept as a private compatibility alias for older internal callers.
+_persist_receipt = persist_artifact_handoff_receipt
 
 
 def load_artifact_handoff_receipt(

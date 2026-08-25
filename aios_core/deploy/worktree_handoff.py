@@ -462,20 +462,21 @@ class WorktreeRegistry:
             raise WorktreeHandoffError("Cannot clean a worktree owned by another run")
         if current.status == WorktreeStatus.REMOVED:
             return current
-        current = self.transition(
-            current.worktree_id,
-            WorktreeStatus.CLEANUP_PENDING,
-            owner=owner,
-            expected={
-                WorktreeStatus.ARTIFACT_CLAIMED,
-                WorktreeStatus.VERIFYING,
-                WorktreeStatus.SANITIZING,
-                WorktreeStatus.SEALING,
-                WorktreeStatus.SEALED,
-                WorktreeStatus.FAILED,
-                WorktreeStatus.CLEANUP_FAILED,
-            },
-        )
+        if current.status != WorktreeStatus.CLEANUP_PENDING:
+            current = self.transition(
+                current.worktree_id,
+                WorktreeStatus.CLEANUP_PENDING,
+                owner=owner,
+                expected={
+                    WorktreeStatus.ARTIFACT_CLAIMED,
+                    WorktreeStatus.VERIFYING,
+                    WorktreeStatus.SANITIZING,
+                    WorktreeStatus.SEALING,
+                    WorktreeStatus.SEALED,
+                    WorktreeStatus.FAILED,
+                    WorktreeStatus.CLEANUP_FAILED,
+                },
+            )
         try:
             self._validate_registry_path(current)
             registration = registered_worktree(current.repository, current.path)

@@ -24,6 +24,23 @@ from .store import ProjectStore
 mcp = FastMCP("aios-deploy")
 
 
+def _legacy_component_mutations_enabled() -> bool:
+    return os.getenv("AIOS_ENABLE_LEGACY_COMPONENT_MUTATIONS", "").lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+
+
+def _legacy_component_mutation_disabled() -> dict:
+    return {
+        "status": "error",
+        "error_code": "legacy_component_mutation_disabled",
+        "error": "Legacy component submissions are disabled after aggregate cutover.",
+        "retryable": False,
+    }
+
+
 @mcp.tool()
 def deploy(slug: str) -> dict:
     """Build and run the project in the current directory as a live service.
@@ -49,6 +66,8 @@ def deploy(slug: str) -> dict:
 
 
 def _deploy_cloud(component: Literal["database", "server", "frontend"]) -> dict:
+    if not _legacy_component_mutations_enabled():
+        return _legacy_component_mutation_disabled()
     try:
         current_dir = os.getcwd()
         app_dir = find_deployment_root(current_dir) or current_dir
@@ -98,6 +117,8 @@ def deploy_app_pipeline(
     every requested prerequisite reports active, and pushes durable completion
     events back to this device.
     """
+    if not _legacy_component_mutations_enabled():
+        return _legacy_component_mutation_disabled()
     try:
         current_dir = os.getcwd()
         app_dir = find_deployment_root(current_dir) or current_dir

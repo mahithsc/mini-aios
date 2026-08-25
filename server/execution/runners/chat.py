@@ -70,8 +70,7 @@ def _codex_context_messages(run: Run) -> list[Message]:
                 handoff_context = (
                     "Trusted completed workspace_handoff: "
                     f"{json.dumps(workspace_handoff, default=str, sort_keys=True)}. "
-                    "For deployment, call create_app_artifact with only its exact "
-                    "handoff_id. "
+                    "For deployment, call deploy_app with only its exact handoff_id. "
                 )
             instruction = (
                 f"Codex reported: {record.get('result') or '(empty)'}. "

@@ -1,14 +1,13 @@
-"""Main-agent tools for cloud app identity and legacy local app lifecycle.
+"""Main-agent tools for app identity, aggregate deploys, and local lifecycle.
 
 Deployed services outlive the Codex session that built them, so the main agent
 needs to list / inspect / debug / restart / stop them. Thin wrappers over the
 durable ProjectStore + Supervisor. ``_store``/``_sup`` are the injection seams
 for tests.
 
-Artifact and deployment operations are owned by the main agent. Codex prepares
-an immutable registered handoff; these tools validate and upload it, enqueue the
-cloud pipeline, and expose status without accepting model-supplied source paths,
-revisions, component lists, or provider targets.
+Codex prepares an immutable registered handoff. The aggregate facade validates,
+uploads, and submits it without accepting model-supplied source paths,
+revisions, component lists, route IDs, or provider targets.
 """
 
 from __future__ import annotations
@@ -22,26 +21,23 @@ from ..app_workspaces import (
     resolve_app_workspace,
 )
 from ..runtime_context import get_current_chat_id
-from .artifact_errors import (
-    ArtifactCreationError,
-    ArtifactHandoffNotReadyError,
-    ArtifactManifestRejectedError,
-    DeploymentReceiptNotFoundError,
-    InvalidArtifactHandoffError,
+from .aggregate_contract import (
+    AggregateDeploymentRead,
+    AggregateErrorCode,
+    AggregateErrorResponse,
+    AggregateDeploymentStage,
+    ErrorResponseStatus,
+    GetAppDeploymentRequest,
+    adapt_legacy_pipeline,
+    aggregate_mutation_response_adapter,
 )
 from .cloud_client import CloudDeployClient, CloudDeployError
-from .handoff_artifacts import (
-    ArtifactHandoffReceipt,
-    create_uploaded_artifact_from_handoff,
-    load_artifact_handoff_receipt,
-)
-from .manifest import ManifestValidationError, load_deployment_manifest
+from .local_facade import deploy_app_from_handoff
 from .store import ProjectStore
 from .supervisor import Supervisor
 from .worktree_handoff import (
     WorktreeHandoffError,
     WorktreeRegistry,
-    WorktreeStatus,
 )
 
 
@@ -59,47 +55,6 @@ def _cloud() -> CloudDeployClient:
 
 def _worktrees() -> WorktreeRegistry:
     return WorktreeRegistry()
-
-
-def _artifact_error_response(
-    error: ArtifactCreationError,
-    *,
-    handoff_id: str,
-    **values: object,
-) -> dict:
-    """Translate a typed artifact failure into a model-actionable tool result."""
-
-    return {
-        "status": "error",
-        "error_code": error.code,
-        "error": str(error),
-        "agent_instruction": error.agent_instruction,
-        "retryable": error.retryable,
-        "handoff_id": handoff_id,
-        "cleanup_status": "not_completed",
-        **values,
-    }
-
-
-def _uploaded_artifact(artifact_id: str) -> ArtifactHandoffReceipt:
-    try:
-        return load_artifact_handoff_receipt(
-            registry=_worktrees(),
-            artifact_id=artifact_id,
-        )
-    except WorktreeHandoffError as exc:
-        raise DeploymentReceiptNotFoundError("artifact", artifact_id) from exc
-
-
-def _dependency_error_response(error: ArtifactCreationError, **values: object) -> dict:
-    return {
-        "status": "error",
-        "error_code": error.code,
-        "error": str(error),
-        "agent_instruction": error.agent_instruction,
-        "retryable": error.retryable,
-        **values,
-    }
 
 
 def app_create(name: str) -> dict:
@@ -166,11 +121,33 @@ def app_workspace(app_id: str) -> dict:
 
 
 def app_info(app_id: str) -> dict:
-    """Get cloud app metadata, component deployment state, and active URLs."""
+    """Get sanitized app metadata without internal deployment/provider IDs."""
     try:
-        return _cloud().get_app_info(app_id)
+        payload = _cloud().get_app_info(app_id)
     except CloudDeployError as exc:
         return {"error": str(exc)}
+    app = payload.get("app") if isinstance(payload.get("app"), dict) else {}
+    components = (
+        payload.get("components")
+        if isinstance(payload.get("components"), dict)
+        else {}
+    )
+    return {
+        "app": {
+            key: app[key]
+            for key in ("id", "name", "status", "created_at", "deleted_at")
+            if key in app
+        },
+        "components": {
+            component: {
+                key: state[key]
+                for key in ("latest_status", "latest_error_code", "updated_at")
+                if key in state
+            }
+            for component in ("database", "server", "frontend")
+            if isinstance((state := components.get(component)), dict)
+        },
+    }
 
 
 def secrets_list() -> dict:
@@ -189,196 +166,148 @@ def apps_list() -> dict:
         return {"error": str(exc)}
 
 
-def create_app_artifact(handoff_id: str) -> dict:
-    """Validate, upload, and clean a completed Codex workspace handoff."""
-
-    registry = _worktrees()
-    try:
-        try:
-            handoff = registry.get_handoff(handoff_id)
-        except WorktreeHandoffError as exc:
-            raise InvalidArtifactHandoffError(str(exc)) from exc
-
-        if handoff.status != WorktreeStatus.HANDOFF_READY:
-            raise ArtifactHandoffNotReadyError(handoff.status)
-        if handoff.source_commit is None:
-            raise InvalidArtifactHandoffError(
-                "The ready Codex handoff does not contain a source commit."
-            )
-        app_id = handoff.app_id
-        workspace_path = handoff.path
-        source_commit = handoff.source_commit
-
-        try:
-            manifest = load_deployment_manifest(handoff.path)
-        except (ManifestValidationError, OSError) as exc:
-            raise ArtifactManifestRejectedError(str(exc)) from exc
-
-        if manifest.app_id != app_id:
-            raise ArtifactManifestRejectedError(
-                "aios.deploy.yaml app_id does not match the artifact handoff: "
-                f"expected {app_id}, found {manifest.app_id}"
-            )
-    except ArtifactCreationError as exc:
-        values: dict[str, object] = {}
-        if isinstance(exc, ArtifactManifestRejectedError):
-            values = {
-                "app_id": locals().get("app_id"),
-                "workspace_path": locals().get("workspace_path"),
-                "source_commit": locals().get("source_commit"),
-                "verification_status": "manifest_rejected",
-            }
-        return _artifact_error_response(exc, handoff_id=handoff_id, **values)
+def deploy_app(handoff_id: str) -> dict:
+    """Crash-safely turn one exact Codex handoff into one cloud submission."""
 
     try:
-        uploaded = create_uploaded_artifact_from_handoff(
-            registry=registry,
-            cloud=_cloud(),
-            handoff_id=handoff_id,
-        )
-    except (WorktreeHandoffError, CloudDeployError, OSError) as exc:
-        return {
-            "status": "error",
-            "error_code": "artifact_creation_failed",
-            "error": str(exc),
-            "agent_instruction": (
-                "Stop this deployment chain. Inspect the handoff registry and cloud "
-                "artifact error; retry only when the same handoff remains safely "
-                "claimable or start a new Codex handoff."
-            ),
-            "retryable": False,
-            "handoff_id": handoff_id,
-            "app_id": app_id,
-            "workspace_path": workspace_path,
-            "source_commit": source_commit,
-            "cleanup_status": "failed_or_unknown",
-        }
-
-    receipt = uploaded.model_dump(mode="json")
-    return {
-        **receipt,
-        "status": "ready",
-        "workspace_path": workspace_path,
-        "artifact_created": True,
-        "artifact_uploaded": True,
-        "artifact_verified": True,
-        "worktree_removed": uploaded.cleanup_status == WorktreeStatus.REMOVED,
-        "stubbed": False,
-    }
-
-
-def prepare_app_route(artifact_id: str) -> dict:
-    """Provision the stable public route required by an uploaded artifact."""
-
-    try:
-        artifact = _uploaded_artifact(artifact_id)
-    except ArtifactCreationError as exc:
-        return _dependency_error_response(exc, artifact_id=artifact_id)
-
-    public = [
-        component
-        for component in ("server", "frontend")
-        if component in artifact.components
-    ]
-    if not public:
-        return {
-            "status": "error",
-            "error": "database-only artifacts do not require a public app route",
-            "artifact_id": artifact_id,
-        }
-    try:
-        route = _cloud().prepare_app_route(
-            app_id=artifact.app_id,
-            artifact_id=artifact.artifact_id,
-        )
+        registry = _worktrees()
+        cloud = _cloud()
     except CloudDeployError as exc:
-        return {"status": "error", "artifact_id": artifact_id, "error": str(exc)}
-    return {
-        **route,
-        "route_id": route.get("id"),
-        "status": "ready" if route.get("state") in {"ready", "active"} else route.get("state"),
-        "components": artifact.components,
-        "stubbed": False,
-    }
-
-
-def deploy_app_artifact(
-    artifact_id: str,
-    route_id: str | None = None,
-) -> dict:
-    """Enqueue the exact uploaded artifact as an ordered cloud pipeline."""
-
-    try:
-        artifact = _uploaded_artifact(artifact_id)
-    except ArtifactCreationError as exc:
-        return _dependency_error_response(exc, artifact_id=artifact_id)
-
-    app_id = artifact.app_id
-    requested = [
-        component
-        for component in ("database", "server", "frontend")
-        if component in artifact.components
-    ]
-    has_public_component = any(
-        component in {"server", "frontend"} for component in requested
+        return {
+            "contract_version": 1,
+            "ok": False,
+            "status": "error",
+            "error_code": "retryable_failure",
+            "error_message": str(exc),
+            "retryable": True,
+            "deployment_id": None,
+            "failing_stage": "artifact",
+            "diagnostic_id": None,
+        }
+    except (OSError, WorktreeHandoffError) as exc:
+        return {
+            "contract_version": 1,
+            "ok": False,
+            "status": "error",
+            "error_code": "internal_error",
+            "error_message": str(exc),
+            "retryable": True,
+            "deployment_id": None,
+            "failing_stage": "artifact",
+            "diagnostic_id": None,
+        }
+    result = deploy_app_from_handoff(
+        handoff_id,
+        registry=registry,
+        cloud=cloud,
     )
-    if has_public_component:
-        if not route_id:
-            error = DeploymentReceiptNotFoundError("route", "")
-            return _dependency_error_response(
-                error, artifact_id=artifact_id, route_id=route_id
-            )
+    return result.model_dump(mode="json")
+
+
+def _aggregate_error(error: Exception, *, deployment_id: str | None = None) -> dict:
+    error_code = AggregateErrorCode.INTERNAL_ERROR
+    response_status = ErrorResponseStatus.ERROR
+    retryable = False
+    response_deployment_id = deployment_id
+    failing_stage = AggregateDeploymentStage.PREFLIGHT
+    diagnostic_id = None
+    if isinstance(error, CloudDeployError):
         try:
-            route = _cloud().get_app_route(app_id=app_id, route_id=route_id)
-        except CloudDeployError as exc:
-            return {
-                "status": "error",
-                "artifact_id": artifact_id,
-                "route_id": route_id,
-                "error": str(exc),
-            }
-        if route.get("artifact_id") != artifact_id:
-            return {
-                "status": "error",
-                "error_code": "deployment_receipt_mismatch",
-                "error": "The route belongs to a different artifact.",
-                "artifact_id": artifact_id,
-                "route_id": route_id,
-            }
-        if route.get("provisioning_status") != "provisioned":
-            return {
-                "status": "error",
-                "error": "The app route is not provisioned.",
-                "artifact_id": artifact_id,
-                "route_id": route_id,
-            }
-    elif route_id is not None:
-        return {
-            "status": "error",
-            "error": "route_id must be omitted for database-only artifacts",
-        }
+            error_code = AggregateErrorCode(error.error_code)
+        except (TypeError, ValueError):
+            error_code = AggregateErrorCode.RETRYABLE_FAILURE
+        retryable = error.retryable if error.retryable is not None else True
+        response_deployment_id = error.deployment_id or deployment_id
+        try:
+            response_status = ErrorResponseStatus(error.status)
+        except (TypeError, ValueError):
+            pass
+        try:
+            failing_stage = AggregateDeploymentStage(error.failing_stage)
+        except (TypeError, ValueError):
+            pass
+        diagnostic_id = error.diagnostic_id
+    return AggregateErrorResponse(
+        status=response_status,
+        error_code=error_code,
+        error_message=str(error),
+        retryable=retryable,
+        deployment_id=response_deployment_id,
+        failing_stage=failing_stage,
+        diagnostic_id=diagnostic_id,
+    ).model_dump(mode="json")
+
+
+def _validated_deployment_id(deployment_id: str) -> str | dict:
     try:
-        pipeline = _cloud().enqueue_pipeline(
-            app_id=app_id,
-            artifact_id=artifact_id,
-            components=requested,
-            idempotency_key=f"main-agent:{artifact_id}:{route_id or 'database-only'}",
+        return GetAppDeploymentRequest(deployment_id=deployment_id).deployment_id
+    except ValueError as exc:
+        return AggregateErrorResponse(
+            status=ErrorResponseStatus.REJECTED,
+            error_code=AggregateErrorCode.VALIDATION_FAILED,
+            error_message=str(exc),
+            retryable=False,
+            failing_stage=AggregateDeploymentStage.PREFLIGHT,
+        ).model_dump(mode="json")
+
+
+def _aggregate_mutation(operation, *, deployment_id: str) -> dict:
+    validated = _validated_deployment_id(deployment_id)
+    if isinstance(validated, dict):
+        return validated
+    try:
+        payload = operation(_cloud(), validated)
+        parsed = aggregate_mutation_response_adapter.validate_python(payload)
+        return parsed.model_dump(mode="json")
+    except (CloudDeployError, ValueError) as exc:
+        return _aggregate_error(exc, deployment_id=deployment_id)
+
+
+def get_app_deployment(deployment_id: str) -> dict:
+    """Read one aggregate deployment through the canonical model-facing contract."""
+
+    validated = _validated_deployment_id(deployment_id)
+    if isinstance(validated, dict):
+        return validated
+    try:
+        cloud = _cloud()
+        payload = (
+            cloud.get_deployment_pipeline(validated)
+            if validated.startswith("pip_")
+            else cloud.get_aggregate_deployment(validated)
         )
-    except CloudDeployError as exc:
-        return {"status": "error", "artifact_id": artifact_id, "error": str(exc)}
-    deployments = [
-        {**item, "deployment_id": item.get("id")}
-        for item in pipeline.get("deployments", [])
-        if isinstance(item, dict)
-    ]
-    return {
-        **pipeline,
-        "pipeline_id": pipeline.get("id"),
-        "route_id": route_id,
-        "components": requested,
-        "deployments": deployments,
-        "stubbed": False,
-    }
+        if validated.startswith("pip_"):
+            return adapt_legacy_pipeline(payload).model_dump(mode="json")
+        return AggregateDeploymentRead.model_validate(payload).model_dump(mode="json")
+    except (CloudDeployError, ValueError) as exc:
+        return _aggregate_error(exc, deployment_id=deployment_id)
+
+
+def resume_app_deployment(deployment_id: str) -> dict:
+    """Resume only a pre-mutation deployment waiting for secret bindings."""
+
+    return _aggregate_mutation(
+        lambda cloud, current: cloud.resume_aggregate_deployment(current),
+        deployment_id=deployment_id,
+    )
+
+
+def retry_app_deployment(deployment_id: str) -> dict:
+    """Retry a failed aggregate deployment after provider reconciliation."""
+
+    return _aggregate_mutation(
+        lambda cloud, current: cloud.retry_aggregate_deployment(current),
+        deployment_id=deployment_id,
+    )
+
+
+def rollback_app_deployment(deployment_id: str) -> dict:
+    """Queue a compatible aggregate rollback to its captured base snapshot."""
+
+    return _aggregate_mutation(
+        lambda cloud, current: cloud.rollback_aggregate_deployment(current),
+        deployment_id=deployment_id,
+    )
 
 
 def app_deployment_status(app_id: str) -> dict:
@@ -426,40 +355,6 @@ def deployment_events(deployment_id: str, after: int = -1) -> dict:
         }
 
 
-def activate_app_route(app_id: str, route_id: str, pipeline_id: str) -> dict:
-    """Atomically point a stable app route at a completed cloud pipeline."""
-
-    if not all(
-        isinstance(value, str) and value.strip()
-        for value in (app_id, route_id, pipeline_id)
-    ):
-        return {
-            "status": "error",
-            "error": "app_id, route_id, and pipeline_id are required",
-        }
-    try:
-        result = _cloud().activate_app_route(
-            app_id=app_id,
-            route_id=route_id,
-            pipeline_id=pipeline_id,
-        )
-    except CloudDeployError as exc:
-        return {
-            "status": "error",
-            "app_id": app_id,
-            "route_id": route_id,
-            "pipeline_id": pipeline_id,
-            "error": str(exc),
-        }
-    return {
-        **result,
-        "route_id": result.get("id", route_id),
-        "pipeline_id": pipeline_id,
-        "status": result.get("state"),
-        "stubbed": False,
-    }
-
-
 def app_route_status(app_id: str, route_id: str) -> dict:
     """Return owner-scoped durable route state from the cloud control plane."""
 
@@ -478,19 +373,6 @@ def app_route_status(app_id: str, route_id: str) -> dict:
         "status": result.get("state"),
         "stubbed": False,
     }
-
-
-def rollback_app_artifact(deployment_id: str) -> dict:
-    """Queue a cloud rollback to a prior immutable deployment artifact."""
-
-    try:
-        return _cloud().rollback_deployment(deployment_id)
-    except CloudDeployError as exc:
-        return {
-            "status": "error",
-            "deployment_id": deployment_id,
-            "error": str(exc),
-        }
 
 
 def app_status(slug: str) -> dict:

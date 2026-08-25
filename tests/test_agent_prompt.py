@@ -50,41 +50,45 @@ def test_prompt_routes_deployment_through_artifact_handoff() -> None:
     assert "MAIN-AGENT DEPLOYMENT" in prompt
     assert "Codex owns code changes" in prompt
     assert "it never deploys" in prompt
-    assert "`create_app_artifact`" in prompt
-    assert "`prepare_app_route`" in prompt
-    assert "`deploy_app_artifact`" in prompt
-    assert "forward its exact `route_id`" in prompt
+    assert "`deploy_app`" in prompt
+    assert "`get_app_deployment`" in prompt
+    assert "`resume_app_deployment`" in prompt
+    assert "`retry_app_deployment`" in prompt
+    assert "`rollback_app_deployment`" in prompt
     assert "never exposes or authorizes a reserved handoff" in prompt
     assert "`workspace_handoff` with `status=handoff_ready`" in prompt
     assert "pass only that result's exact `handoff_id`" in prompt
-    assert "never pass app paths or revisions into artifact creation" in prompt
-    assert "using only that artifact's exact `artifact_id`" in prompt
-    assert "Downstream tools resolve the app and component list" in prompt
+    assert "never pass app paths, revisions, app IDs, component lists" in prompt
+    assert "The cloud alone derives and sequences database, server" in prompt
+    assert "must never sequence components" in prompt
     assert "never call `write`, `edit`, shell/process tools" in prompt
-    assert "artifact_verified=true" in prompt
-    assert "provisioning_status=provisioned" in prompt
-    assert "DEPLOYMENT STATUS CALL SEQUENCE — MANDATORY" in prompt
-    assert "Call `deployment_status` for every component deployment ID" in prompt
-    assert (
-        "call `deployment_events` for each deployment"
-        in prompt
-    )
-    assert "continue bounded status and event checks" in prompt
-    assert (
-        "call `activate_app_route` only after the pipeline and every public component are active"
-        in prompt
-    )
-    assert "then call `app_route_status` with the exact app and route IDs" in prompt
+    assert "AGGREGATE DEPLOYMENT STATUS — MANDATORY" in prompt
+    assert "Only `status=active` proves deployment completion" in prompt
+    assert "also require `live=true`" in prompt
+    assert "queued mutation response" in prompt
+    assert "manually activate a route" in prompt
+
+    for legacy_tool in (
+        "create_app_artifact",
+        "prepare_app_route",
+        "deploy_app_artifact",
+        "deployment_pipeline_status",
+        "deployment_events",
+        "activate_app_route",
+        "app_route_status",
+        "rollback_app_artifact",
+    ):
+        assert f'"{legacy_tool}": (' not in prompt
 
 
 def test_prompt_distinguishes_git_cleanliness_from_worktree_cleanup() -> None:
     prompt = _prompt()
 
     assert "A clean canonical Git repository is not the same" in prompt
-    assert "cleanup_status=removed" in prompt
-    assert "A top-level `ready` or `active` value never overrides" in prompt
-    assert "does not make a hostname live" in prompt
-    assert "`stubbed=false`, `live=true`" in prompt
+    assert "durably resumes artifact sealing" in prompt
+    assert "A top-level accepted, queued, or running value never proves completion" in prompt
+    assert "public app is live only" in prompt
+    assert "`live=true` and a `canonical_url`" in prompt
 
 
 def test_prompt_keeps_app_versioning_internal_for_nontechnical_users() -> None:

@@ -313,7 +313,7 @@ def test_terminal_child_flows_through_verified_main_continuation(
     messages = chat_runner_module._codex_context_messages(continuation)
     assert "Changed app.py" in str(messages[0].content)
     assert "wh_ready123" in str(messages[0].content)
-    assert "create_app_artifact with only its exact handoff_id" in str(
+    assert "deploy_app with only its exact handoff_id" in str(
         messages[0].content
     )
     assert "run proportionate verification" in str(messages[0].content)

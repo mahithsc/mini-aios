@@ -452,7 +452,9 @@ def test_app_server_happy_path_streams_and_completes(valid_path, monkeypatch):
     assert record["status"] == "done"
     assert record["result"] == "Implemented it."
     assert "cloud_deploy" not in record["capabilities"]
-    assert "-c" not in mgr.get(started["job_id"]).cmd
+    assert not any(
+        "mcp_servers.deploy" in arg for arg in mgr.get(started["job_id"]).cmd
+    )
     assert "error" in mgr.poll(started["job_id"], session_id="another-chat")
     assert process.stdin is not None
     assert any(message.get("method") == "initialize" for message in process.received)
@@ -490,7 +492,9 @@ def test_deploy_contract_returns_validated_workspace_handoff(tmp_path, monkeypat
     ]["source_commit"]
     assert result["workspace_handoff"]["provenance_commit"] is None
     assert "cloud_deploy" not in record["capabilities"]
-    assert "-c" not in mgr.get(started["job_id"]).cmd
+    assert not any(
+        "mcp_servers.deploy" in arg for arg in mgr.get(started["job_id"]).cmd
+    )
     assert registry.get_app_lease("app_test123") is None
 
 

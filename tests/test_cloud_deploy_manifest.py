@@ -11,7 +11,12 @@ from aios_core.deploy.archive import (
     create_git_artifact_archive,
 )
 from aios_core.deploy.manifest import (
+    DatabaseChangeSet,
     ManifestValidationError,
+    canonical_database_change_set_sha256,
+    canonical_manifest_bytes,
+    canonical_manifest_sha256,
+    deployment_manifest_json_schema,
     load_deployment_manifest,
     validate_artifact_tree,
     validate_cloud_artifact,
@@ -60,6 +65,9 @@ def test_valid_manifest_and_artifact_are_deterministic(tmp_path: Path) -> None:
     assert manifest.database.required_extensions == ["vector"]
     assert manifest.server is not None
     assert manifest.server.secrets[0].secret_ref == "sec_primary"
+    serialized_manifest = manifest.model_dump(mode="json", exclude_none=True)
+    assert "database_compatibility" not in serialized_manifest["server"]
+    assert "writer_capabilities" not in serialized_manifest["server"]
     assert first == second
     assert first.file_count == 5
 
@@ -107,7 +115,6 @@ frontend:
 @pytest.mark.parametrize(
     "manifest",
     [
-        "version: 2\napp_id: app_abc\nserver:\n  source: server\n",
         "version: 1\napp_id: app_abc\n",
         (
             "version: 1\napp_id: app_abc\nserver:\n"
@@ -136,6 +143,292 @@ def test_invalid_manifest_contract_is_rejected(tmp_path: Path, manifest: str) ->
 
     with pytest.raises(ManifestValidationError):
         load_deployment_manifest(tmp_path)
+
+
+def _write_v2_expand_app(root: Path) -> None:
+    (root / "database" / "migrations" / "expand").mkdir(parents=True)
+    (root / "database" / "migrations" / "expand" / "003_full_name.sql").write_text(
+        "alter table users add column full_name text;\n"
+    )
+    (root / "server").mkdir()
+    (root / "server" / "Dockerfile").write_text("FROM python:3.12-slim\n")
+    (root / "server" / "app.py").write_text("print('ready')\n")
+    (root / "frontend").mkdir()
+    (root / "frontend" / "index.html").write_text("<h1>Ready</h1>\n")
+    (root / "aios.deploy.yaml").write_text(
+        """
+version: 2
+app_id: app_manifestv2
+database:
+  target_compatibility_generation: 3
+  expand_migrations: database/migrations/expand
+  required_extensions:
+    - vector
+    - pgcrypto
+    - vector
+  backfills:
+    - id: copy_name_to_full_name_v1
+      table: users
+      cursor:
+        column: id
+        type: uuid
+      assignments:
+        full_name:
+          copy_from: name
+      reconcile:
+        authoritative_column: name
+        target_column: full_name
+        condition: differs
+      required_writer_capability: dual_write_name_full_name_v1
+      required_database_generation: 3
+      batch_size: 500
+server:
+  source: server
+  dockerfile: server/Dockerfile
+  health_path: /health
+  database_compatibility:
+    min_generation: 2
+    max_generation: 4
+  writer_capabilities:
+    - dual_write_name_full_name_v1
+frontend:
+  source: frontend
+""".lstrip()
+    )
+
+
+def test_manifest_v2_accepts_expand_backfill_and_compatible_server(
+    tmp_path: Path,
+) -> None:
+    _write_v2_expand_app(tmp_path)
+
+    manifest = load_deployment_manifest(tmp_path)
+
+    assert manifest.version == 2
+    assert isinstance(manifest.database, DatabaseChangeSet)
+    assert manifest.database.target_compatibility_generation == 3
+    assert manifest.database.required_extensions == ["pgcrypto", "vector"]
+    assert manifest.database.backfills[0].batch_size == 500
+    assert manifest.server is not None
+    assert manifest.server.writer_capabilities == ["dual_write_name_full_name_v1"]
+
+
+def test_manifest_v2_accepts_server_only_release(tmp_path: Path) -> None:
+    (tmp_path / "server").mkdir()
+    (tmp_path / "server" / "Dockerfile").write_text("FROM scratch\n")
+    (tmp_path / "aios.deploy.yaml").write_text(
+        """
+version: 2
+app_id: app_serverv2
+server:
+  source: server
+  dockerfile: server/Dockerfile
+  database_compatibility:
+    min_generation: 2
+    max_generation: 4
+""".lstrip()
+    )
+
+    manifest = load_deployment_manifest(tmp_path)
+
+    assert manifest.version == 2
+    assert manifest.database is None
+    assert manifest.server is not None
+    assert manifest.server.database_compatibility is not None
+
+
+def test_manifest_v2_accepts_database_only_contract(tmp_path: Path) -> None:
+    contract = tmp_path / "database" / "migrations" / "contract"
+    contract.mkdir(parents=True)
+    (contract / "004_remove_name.sql").write_text(
+        "alter table users drop column name;\n"
+    )
+    (tmp_path / "aios.deploy.yaml").write_text(
+        """
+version: 2
+app_id: app_contractv2
+database:
+  target_compatibility_generation: 4
+  contract_migrations: database/migrations/contract
+  contract_requirements:
+    completed_backfills:
+      - copy_name_to_full_name_v1
+    required_writer_capabilities:
+      - full_name_authoritative_v1
+    forbidden_writer_capabilities:
+      - dual_write_name_full_name_v1
+""".lstrip()
+    )
+
+    manifest = load_deployment_manifest(tmp_path)
+
+    assert isinstance(manifest.database, DatabaseChangeSet)
+    assert manifest.database.contract_migrations == "database/migrations/contract"
+    assert manifest.database.contract_requirements is not None
+
+
+def test_manifest_v2_contract_cannot_mix_extension_changes(tmp_path: Path) -> None:
+    contract = tmp_path / "database" / "migrations" / "contract"
+    contract.mkdir(parents=True)
+    (contract / "004_remove_name.sql").write_text(
+        "alter table users drop column name;\n"
+    )
+    (tmp_path / "aios.deploy.yaml").write_text(
+        """
+version: 2
+app_id: app_contractextension
+database:
+  target_compatibility_generation: 4
+  contract_migrations: database/migrations/contract
+  contract_requirements:
+    completed_backfills:
+      - copy_name_to_full_name_v1
+    required_writer_capabilities:
+      - full_name_authoritative_v1
+    forbidden_writer_capabilities:
+      - dual_write_name_full_name_v1
+  required_extensions:
+    - vector
+""".lstrip()
+    )
+
+    with pytest.raises(ManifestValidationError, match="extension changes"):
+        load_deployment_manifest(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        (
+            "  expand_migrations: database/migrations/expand\n",
+            "  expand_migrations: database/migrations/expand\n"
+            "  contract_migrations: database/migrations/contract\n",
+        ),
+        (
+            "    - dual_write_name_full_name_v1\n",
+            "    - unrelated_writer_v1\n",
+        ),
+        (
+            "    max_generation: 4\n",
+            "    max_generation: 2\n",
+        ),
+        (
+            "frontend:\n  source: frontend\n",
+            "frontend:\n  source: frontend\n"
+            "  writer_capabilities:\n    - browser_write\n",
+        ),
+        (
+            "          copy_from: name\n",
+            "          sql: update users set full_name = name\n",
+        ),
+    ],
+)
+def test_manifest_v2_rejects_unsafe_or_incompatible_shapes(
+    tmp_path: Path,
+    replacement: tuple[str, str],
+) -> None:
+    _write_v2_expand_app(tmp_path)
+    path = tmp_path / "aios.deploy.yaml"
+    original, invalid = replacement
+    path.write_text(path.read_text().replace(original, invalid, 1))
+    if "contract_migrations" in invalid:
+        (tmp_path / "database" / "migrations" / "contract").mkdir()
+
+    with pytest.raises(ManifestValidationError):
+        load_deployment_manifest(tmp_path)
+
+
+def test_manifest_v2_rejects_contract_release_with_code(tmp_path: Path) -> None:
+    contract = tmp_path / "database" / "migrations" / "contract"
+    contract.mkdir(parents=True)
+    (contract / "004_remove_name.sql").write_text("select 1;\n")
+    (tmp_path / "server").mkdir()
+    (tmp_path / "server" / "Dockerfile").write_text("FROM scratch\n")
+    (tmp_path / "aios.deploy.yaml").write_text(
+        """
+version: 2
+app_id: app_contractcode
+database:
+  target_compatibility_generation: 4
+  contract_migrations: database/migrations/contract
+  contract_requirements:
+    completed_backfills:
+      - copy_name_to_full_name_v1
+    required_writer_capabilities:
+      - full_name_authoritative_v1
+    forbidden_writer_capabilities:
+      - dual_write_name_full_name_v1
+server:
+  source: server
+  dockerfile: server/Dockerfile
+  database_compatibility:
+    min_generation: 3
+    max_generation: 4
+""".lstrip()
+    )
+
+    with pytest.raises(ManifestValidationError, match="database-only"):
+        load_deployment_manifest(tmp_path)
+
+
+def test_manifest_v1_cannot_request_v2_database_work(tmp_path: Path) -> None:
+    expand = tmp_path / "database" / "migrations" / "expand"
+    expand.mkdir(parents=True)
+    (expand / "001.sql").write_text("select 1;\n")
+    (tmp_path / "aios.deploy.yaml").write_text(
+        """
+version: 1
+app_id: app_v1backfill
+database:
+  target_compatibility_generation: 1
+  expand_migrations: database/migrations/expand
+""".lstrip()
+    )
+
+    with pytest.raises(ManifestValidationError, match="version 1"):
+        load_deployment_manifest(tmp_path)
+
+
+def test_manifest_v2_rejects_legacy_database_shape(tmp_path: Path) -> None:
+    migrations = tmp_path / "database" / "migrations"
+    migrations.mkdir(parents=True)
+    (migrations / "001.sql").write_text("select 1;\n")
+    (tmp_path / "aios.deploy.yaml").write_text(
+        """
+version: 2
+app_id: app_v2legacy
+database:
+  migrations: database/migrations
+""".lstrip()
+    )
+
+    with pytest.raises(ManifestValidationError, match="version 2"):
+        load_deployment_manifest(tmp_path)
+
+
+def test_manifest_checksums_are_canonical_and_documented(tmp_path: Path) -> None:
+    _write_v2_expand_app(tmp_path)
+    manifest = load_deployment_manifest(tmp_path)
+    assert isinstance(manifest.database, DatabaseChangeSet)
+
+    first_manifest_hash = canonical_manifest_sha256(manifest)
+    first_database_hash = canonical_database_change_set_sha256(manifest.database)
+    serialized = canonical_manifest_bytes(manifest)
+
+    assert first_manifest_hash == canonical_manifest_sha256(manifest)
+    assert first_database_hash == canonical_database_change_set_sha256(
+        manifest.database
+    )
+    assert serialized.startswith(b'{"app_id":"app_manifestv2","database":')
+    assert first_manifest_hash == (
+        "68cd67cd296ad6a17b35e7abc08f1f52f4d4a29c84f1f8d9df2b04ce7d3f3cc7"
+    )
+    assert first_database_hash == (
+        "c9ebb15d046ea3407f37ef6ad70f73b54fadc463502543789c0dec9bb26467bf"
+    )
+    schema = deployment_manifest_json_schema()
+    assert schema["title"] == "DeploymentManifest"
+    assert "DatabaseChangeSet" in schema["$defs"]
 
 
 @pytest.mark.parametrize(
@@ -185,7 +478,7 @@ def test_artifact_rejects_supported_provider_credentials(
 def test_artifact_rejects_nonempty_safe_env_template(tmp_path: Path) -> None:
     _write_valid_app(tmp_path)
     (tmp_path / ".env.example").write_text(
-        "EMPTY=\nQUOTED_EMPTY=\"\"\nSECRET=not-a-real-secret\n"
+        'EMPTY=\nQUOTED_EMPTY=""\nSECRET=not-a-real-secret\n'
     )
 
     with pytest.raises(ManifestValidationError, match="Non-empty environment"):

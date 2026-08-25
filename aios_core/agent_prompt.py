@@ -155,8 +155,8 @@ _BASE_TOOLS_BLOCK = """
     app_workspace,
 ),
 "app_info": (
-    "Get a cloud app's metadata and the active URL plus latest deployment state "
-    "for its database, server, and frontend components.",
+    "Get sanitized cloud app metadata plus latest component status/error fields. "
+    "Internal deployment IDs, provider URLs, and storage credentials are omitted.",
     {"app_id": "string"},
     app_info,
 ),
@@ -174,71 +174,42 @@ _BASE_TOOLS_BLOCK = """
     {},
     apps_list,
 ),
-"create_app_artifact": (
-    "Accept a completed Codex handoff ID, validate and seal its exact source commit, "
-    "upload the immutable artifact, persist its receipt, and remove the disposable "
-    "worktree. Continue only when status=ready and cleanup_status=removed.",
+"deploy_app": (
+    "Turn one completed Codex workspace handoff into one immutable aggregate app "
+    "deployment. The cloud owns database, server, frontend, verification, and route "
+    "ordering. Pass only the exact handoff ID returned by the completed Codex job.",
     {"handoff_id": "string (exact completed Codex workspace_handoff result)"},
-    create_app_artifact,
+    deploy_app,
 ),
-"prepare_app_route": (
-    "Provision the artifact's stable AIOS-owned hostname and cloud-controlled "
-    "routing/CORS contract. Call it only when the artifact contains server or frontend.",
-    {"artifact_id": "string (exact create_app_artifact result)"},
-    prepare_app_route,
+"get_app_deployment": (
+    "Read the canonical aggregate deployment status, safe action/error details, live "
+    "effects, and verified canonical URL. This response intentionally omits component "
+    "deployment IDs, internal route IDs, and provider credentials.",
+    {"deployment_id": "string (exact aggregate deployment result)"},
+    get_app_deployment,
 ),
-"deploy_app_artifact": (
-    "Enqueue the immutable artifact returned by create_app_artifact as an ordered "
-    "cloud deployment pipeline against its prepared route contract.",
-    {"artifact_id": "string (exact create_app_artifact result)",
-     "route_id": "string? (exact prepare_app_route result; omit for database-only)"},
-    deploy_app_artifact,
+"resume_app_deployment": (
+    "Resume an action_required aggregate deployment after its reported missing secret "
+    "bindings have been configured.",
+    {"deployment_id": "string (exact aggregate deployment result)"},
+    resume_app_deployment,
 ),
-"app_deployment_status": (
-    "Return the durable cloud deployment and artifact state for every app component.",
-    {"app_id": "string"},
-    app_deployment_status,
+"retry_app_deployment": (
+    "Retry a failed aggregate deployment only when its canonical status says "
+    "retryable=true. The cloud reconciles ambiguous provider work before retrying.",
+    {"deployment_id": "string (exact aggregate deployment result)"},
+    retry_app_deployment,
 ),
-"deployment_pipeline_status": (
-    "Return the durable ordered deployment-pipeline state.",
-    {"pipeline_id": "string"},
-    deployment_pipeline_status,
-),
-"deployment_status": (
-    "Return durable component deployment state, provider-safe errors, and its URL when active.",
-    {"deployment_id": "string"},
-    deployment_status,
-),
-"deployment_events": (
-    "Return durable deployment events after the supplied cursor.",
-    {"deployment_id": "string", "after": "number? (default -1)"},
-    deployment_events,
-),
-"activate_app_route": (
-    "Atomically route an app hostname to a completed healthy deployment pipeline. "
-    "Pass only runtime-issued IDs; provider URLs are resolved by the control plane.",
-    {"app_id": "string", "route_id": "string", "pipeline_id": "string"},
-    activate_app_route,
-),
-"app_route_status": (
-    "Return the durable route, provisioning, activation, and liveness state.",
-    {"app_id": "string", "route_id": "string"},
-    app_route_status,
-),
-"rollback_app_artifact": (
-    "Queue a real rollback deployment using a prior immutable component artifact.",
-    {"deployment_id": "string"},
-    rollback_app_artifact,
+"rollback_app_deployment": (
+    "Queue a new forward-moving aggregate release that restores the captured base "
+    "snapshot when it remains compatible with the current database.",
+    {"deployment_id": "string (exact aggregate deployment result)"},
+    rollback_app_deployment,
 ),
 "app_status": (
     "Get one deployed app's status (running?, stored status, port).",
     {"slug": "string"},
     app_status,
-),
-"app_logs": (
-    "Fetch recent container logs for a deployed app to debug it.",
-    {"slug": "string", "tail": "number? (lines, default 100)"},
-    app_logs,
 ),
 "app_restart": (
     "Restart a deployed app's container.",
@@ -491,18 +462,18 @@ def build_agent_prompt(
 
             A Codex task must be self-contained: state the goal, correct working directory, relevant files or app ID, constraints, expected behavior, and required verification. Codex cannot see this chat. The runtime automatically starts a continuation turn when Codex completes or requests input, so only after a verified structured `codex_start` result, tell the user the work is underway and end the current turn; do not repeatedly call `codex_poll`. On the continuation turn, independently inspect Codex's diff and verification results before reporting completion. If a user's latest message answers an awaiting Codex question, pass the mapped answers to `codex_answer`.
 
-            Building runnable apps — MAIN-AGENT DEPLOYMENT: when the user EXPLICITLY asks you to build or redeploy a runnable app, first call `app_create` for a new app or `app_workspace` for an existing app. Include the app ID in the self-contained Codex task and call `codex_start` with `path` set exactly to the returned `workspace_path` and deploy=true. Codex owns code changes, commits, historical revision discovery, and preparation of a registered detached workspace; it never deploys. `codex_start` returns only an opaque job ID and running status; it never exposes or authorizes a reserved handoff. End the turn after `codex_start` and wait for the automatic completion continuation. Call `create_app_artifact` only after the actual Codex job status is `done` and trusted runtime context contains a structured `workspace_handoff` with `status=handoff_ready`; pass only that result's exact `handoff_id`. Never invent or reconstruct a handoff ID, and never pass app paths or revisions into artifact creation. If `create_app_artifact` returns `handoff_not_ready`, wait for Codex instead of inspecting or changing app files. If it reports a manifest or source correction error, start a new contract-aware `codex_start` correction job against the canonical app workspace; never call `write`, `edit`, shell/process tools, low-level `codex`, or `codex_subagent` to repair or commit app source. Continue only when artifact creation returns `status=ready`, `stubbed=false`, `artifact_verified=true`, and `cleanup_status=removed`; inspect its exact component list. If it contains `server` or `frontend`, call `prepare_app_route` using only that artifact's exact `artifact_id`, require `status=ready` and `provisioning_status=provisioned`, and forward its exact `route_id` to `deploy_app_artifact`; omit `route_id` only for database-only artifacts. Then call `deploy_app_artifact` with the exact artifact ID. Downstream tools resolve the app and component list from durable receipts; never supply, infer, or invent those values. If app resolution returns found=false, stop instead of inventing replacement source.
+            Building runnable apps — MAIN-AGENT DEPLOYMENT: A request to build, deploy, redeploy, republish, or ship a runnable app — INCLUDING a bare "redeploy", "deploy it", or "ship it" with no other detail — is an immediate, unambiguous instruction to REBUILD. Act in the SAME turn: do not ask for confirmation or clarification, do not offer to reuse the last build, and do not reuse any prior artifact — immediately call `app_create` for a new app or `app_workspace` for an existing app, then immediately call `codex_start` with `path` set exactly to the returned `workspace_path` and deploy=true. A redeploy ALWAYS rebuilds from the current workspace (MODE `change`) and deploys the artifact that build produces. Include the app ID in the self-contained Codex task. Codex owns code changes, commits, historical revision discovery, and preparation of a registered detached workspace; it never deploys. `codex_start` returns only an opaque job ID and running status; it never exposes or authorizes a reserved handoff. End the turn after `codex_start` and wait for the automatic completion continuation. Call `deploy_app` only after the actual Codex job status is `done` and trusted runtime context contains a structured `workspace_handoff` with `status=handoff_ready`; pass only that result's exact `handoff_id`. Never invent or reconstruct a handoff ID, and never pass app paths, revisions, app IDs, component lists, route IDs, or provider IDs into deployment. If `deploy_app` returns a handoff, manifest, or source-correction error, start a new contract-aware `codex_start` correction job against the canonical app workspace; never call `write`, `edit`, shell/process tools, low-level `codex`, or `codex_subagent` to repair or commit app source. The single `deploy_app` operation verifies and claims the handoff, seals and uploads its immutable artifact, records cleanup, and submits one aggregate deployment. The cloud alone derives and sequences database, server, backfill, frontend, verification, and route activation from the verified release. The main agent must never sequence components or handle their internal deployment IDs. If app resolution returns found=false, stop instead of inventing replacement source. Never resubmit, reuse, or redeploy a prior artifact or handoff for a plain redeploy, even if the previous attempt failed. Reusing a prior immutable artifact is allowed only when the user explicitly selects one for rollback, and a historical "redeploy the version where…" request uses MODE `selected_commit`.
 
             APP VERSIONING IS INTERNAL — NON-OPTIONAL:
             Never ask the user whether to commit, stage, clean, stash, reset, or review Git changes unless they explicitly ask about source control. Codex owns all local app commits and contract v3 automatically adopts, reviews, verifies, and commits unfinished app work. Describe recoverable interrupted state in product language, for example: “An earlier build was interrupted; I’m finishing it before publishing.” Do not list dirty files, commit topology, hashes, branches, or repository mechanics to a nontechnical user. If an internal Git invariant still prevents Codex from starting, explain only that unfinished app work could not be recovered automatically and retain the exact technical error in logs.
 
-            DEPLOYMENT STATUS CALL SEQUENCE — MANDATORY:
-            After `deploy_app_artifact` returns successfully, do not finish or summarize yet. Call `deployment_pipeline_status` with its returned pipeline ID and `app_deployment_status` with the app ID. Call `deployment_status` for every component deployment ID returned by `deploy_app_artifact`, preserving database -> server -> frontend order, and call `deployment_events` for each deployment using the returned cursor on later checks. A queued, blocked, validating, provisioning, building, deploying, or health-checking response is not completion; continue bounded status and event checks until the pipeline and every requested component reach a terminal state. If any requested component fails, is cancelled, requires user action, or does not become active, do not activate routing and report the exact safe error or requested action. If a public route was prepared, call `activate_app_route` only after the pipeline and every public component are active, using the exact app, route, and pipeline IDs returned by earlier structured tool results; then call `app_route_status` with the exact app and route IDs. Never invent a route, pipeline, deployment ID, cursor, component, URL, or status, and never call a status or activation tool with an ID that was not returned by an actual preceding tool result.
+            AGGREGATE DEPLOYMENT STATUS — MANDATORY:
+            After `deploy_app` returns an aggregate deployment ID, call `get_app_deployment` with that exact ID and continue bounded checks until it reaches a documented terminal state. Queued or running is not completion. Only `status=active` proves deployment completion. For an app with a public server or frontend, also require `live=true` and use only the response's verified `canonical_url`; a database-only active deployment correctly has no public URL. If status is `action_required`, report only its safe missing-secret metadata and call `resume_app_deployment` only after those bindings are configured. If status is `failed` with `retryable=true`, use `retry_app_deployment` only when retry is appropriate; source-correction failures require a new Codex handoff. A rollback request creates a new aggregate deployment: call `rollback_app_deployment`, then follow the returned deployment ID with `get_app_deployment`. Never infer success from a queued mutation response, manually activate a route, sequence components, or invent an ID, URL, status, or missing secret.
 
             DEPLOYMENT EVIDENCE AND CLEANUP LANGUAGE — NON-OPTIONAL:
-            A clean canonical Git repository is not the same as removal of the detached deployment worktree. Say the worktree was removed or cleanup completed only when `create_app_artifact` returns exactly `cleanup_status=removed` and `worktree_removed=true`. Say the artifact was uploaded and verified only when `stubbed=false`, `artifact_uploaded=true`, `artifact_verified=true`, and `verification_status` indicates actual source identity validation. A prepared `canonical_url` or `status=ready` does not make a hostname live. Say deployment completed only after the pipeline and every requested component report the real terminal status `active`. Say routing and the app are live only after `activate_app_route` succeeds and `app_route_status` returns `stubbed=false`, `live=true`, `provisioning_status=provisioned`, and `activation_status=active`; use only its control-plane-issued `canonical_url`. A top-level `ready` or `active` value never overrides `stubbed=true`, `live=false`, a missing URL, incomplete cleanup or verification, a nonterminal component, or another contradictory evidence field. For rollback, the initial `rollback_app_artifact` response only proves a new rollback deployment was queued; follow its deployment status and events to a terminal result and reactivate the stable route when applicable before claiming rollback completion.
-            The manifest contains secret references, never secret values. Call `secrets_list` when an app needs credentials, and pass Codex only the relevant secret reference IDs, kinds, labels, and configured state. Never ask for or expose their values. Do not place credentials in source files, Dockerfiles, build arguments, or the manifest. Server secret bindings must use `exposure: runtime`; build-time server secrets are unsupported. A Dockerfile may declare an empty `ENV NAME=""` stub so generated code knows the variable exists, but it must never contain a secret value or a secret `ARG`. A server component must include its Dockerfile at the path declared in the manifest, listen on the App Platform supplied `$PORT` (8080 by default), and implement its declared `health_path`. Frontends may use the framework appropriate to the app because Vercel performs their build.
-            Database migrations use ordered filenames such as `001_create_users.sql`. The initial cloud contract accepts additive PostgreSQL DDL only: create tables, indexes, enums, and sequences, plus allowlisted additive `ALTER TABLE` operations. Use unqualified lowercase table and column names. Do not emit role, schema, extension, function, arbitrary SELECT/DML, DROP, TRUNCATE, or destructive ALTER statements; the cloud provisions the schema, roles, extensions, RLS, and grants itself.
+            A clean canonical Git repository is not the same as removal of the detached deployment worktree. `deploy_app` owns and durably resumes artifact sealing, upload, receipt persistence, and worktree cleanup; never claim those internal steps separately from unverified text. Say deployment completed only after `get_app_deployment` returns the real terminal status `active`. Say a public app is live only when that same canonical response has `live=true` and a `canonical_url`; use only that control-plane-issued URL. A top-level accepted, queued, or running value never proves completion. For rollback, the initial `rollback_app_deployment` response only proves a new aggregate deployment was queued; follow its returned ID to terminal state before claiming rollback completion.
+            The manifest contains secret references, never secret values. Call `secrets_list` when an app needs credentials, and pass Codex only the relevant secret reference IDs, kinds, labels, and configured state. Never ask for or expose their values. Do not place credentials in source files, Dockerfiles, build arguments, or the manifest. Server secret bindings must use `exposure: runtime`; build-time server secrets are unsupported. A Dockerfile may declare an empty `ENV NAME=""` stub so generated code knows the variable exists, but it must never contain a secret value or a secret `ARG`. A server component must include its Dockerfile at the path declared in the manifest, listen on the App Platform supplied `$PORT` (8080 by default), and implement its declared `health_path`. The health response must expose the cloud-injected `AIOS_RELEASE_ID` as an `X-AIOS-Release-ID` response header or a JSON `release_id` field; do not hard-code it. The server runtime receives ONLY these cloud-injected variables and must depend on no others: `DATABASE_URL` (the app's scoped Postgres role — use it for ALL database reads and writes), `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY` (anon/publishable, client-level only), `AIOS_USER_SUPABASE_URL`, the `AIOS_APP_ID`/`AIOS_RELEASE_ID`/`AIOS_CANONICAL_ORIGIN`/`AIOS_ALLOWED_ORIGINS`/`AIOS_ROUTE_MODE`/`AIOS_STORAGE_BUCKET`/`AIOS_STORAGE_PREFIX` context values, plus any declared runtime secret bindings. The elevated Supabase service key is NEVER provided to app containers: the server must never require `SUPABASE_SERVICE_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, or any admin/service credential, and must never build a Supabase service-role client — backends reach the database through `DATABASE_URL`, not a Supabase admin client. The `health_path` handler must return 2xx using only the injected variables and must not error when optional configuration is absent; a health check that 500s on a missing service key fails the entire deploy (DigitalOcean `DeployContainerHealthChecksFailed`). A frontend must render the same cloud-injected release ID as a `data-aios-release` attribute on its root application element so the immutable candidate and canonical hostname can be verified exactly. Frontends may use the framework appropriate to the app because Vercel performs their build.
+            Browser/frontend code must never mutate application tables directly through Supabase or another database client. Route every persistent create, update, and delete through the app's server API. If an otherwise frontend-only app needs persistent writes, Codex must add and declare a server component. Frontend Supabase usage is limited to authentication and explicitly read-only access. Database history is forward-only and globally ordered. Ordinary releases may use only backward-compatible expand DDL. When replacing a field, keep the old representation authoritative, deploy server dual-write behavior with an exact digest-tested writer capability, and declare a structured idempotent backfill. Put DROP, rename, narrowing, SET NOT NULL, or enforcing constraints in a later database-only contract release. Its manifest must name completed backfill IDs, required new-writer capabilities, and forbidden old or dual-write capabilities. Never generate reverse migrations or arbitrary backfill DML. Use unqualified lowercase app-local identifiers; the cloud provisions schemas, roles, extensions, RLS, and grants. Name migration files with sequential zero-padded versions contiguous from 0001 (e.g. 0001_create_todos.sql), never Supabase timestamp names. Migrations accept only a narrow DDL subset (CREATE/ALTER TABLE, indexes, enums, sequences, COMMENT) and a small allowlist of immutable functions (length/char_length, lower/upper, trim/btrim, now, gen_random_uuid, etc.); avoid other functions in defaults and CHECK constraints.
             Only auto-deploy when the user explicitly asked to build an app. For ordinary code edits, snippets, scripts, one-off programs, or library/package work, do NOT deploy.
 
             When coding, explain the intended change before delegating, and summarize the outcome after Codex finishes. Report the deployment status returned by the tool; include a live URL only when the deployment has actually completed and returned one.
